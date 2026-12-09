@@ -1,0 +1,457 @@
+package v8plugin
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"cpadashboard/internal/parser"
+)
+
+// CapturedPayload holds bounded request/response headers & bodies correlated by TraceID / RequestID.
+type CapturedPayload struct {
+	CreatedAt       time.Time
+	LogID           int64
+	Completed       bool
+	SourceFormat    string
+	RequestedModel  string
+	Protocol        parser.Protocol
+	IsStream        bool
+	RequestHeaders  http.Header
+	RequestBody     []byte
+	StatusCode      int
+	ResponseHeaders http.Header
+	ResponseBuf     bytes.Buffer
+	RespTruncated   bool
+	StreamParser    parser.StreamParser
+	LineBuf         bytes.Buffer
+	SkipStreamLine  bool
+}
+
+// PayloadCache buffers in-flight request/response payloads keyed by TraceID (preferred) or RequestID.
+type PayloadCache struct {
+	mu       sync.Mutex
+	entries  map[string]*CapturedPayload
+	maxBytes int
+	maxItems int
+	ttl      time.Duration
+}
+
+// NewPayloadCache creates a bounded PayloadCache.
+func NewPayloadCache(maxBodyKB int) *PayloadCache {
+	limit := maxBodyKB * 1024
+	if limit <= 0 {
+		limit = 2048 * 1024
+	}
+	return &PayloadCache{
+		entries:  make(map[string]*CapturedPayload),
+		maxBytes: limit,
+		maxItems: 2048,
+		ttl:      10 * time.Minute,
+	}
+}
+
+func correlationKey(traceID, requestID string, meta map[string]any) string {
+	if t := strings.TrimSpace(traceID); t != "" {
+		return "t:" + t
+	}
+	if meta != nil {
+		if t, ok := meta["trace_id"].(string); ok && strings.TrimSpace(t) != "" {
+			return "t:" + strings.TrimSpace(t)
+		}
+		if r, ok := meta["request_id"].(string); ok && strings.TrimSpace(r) != "" {
+			return "r:" + strings.TrimSpace(r)
+		}
+	}
+	if r := strings.TrimSpace(requestID); r != "" {
+		return "r:" + r
+	}
+	return ""
+}
+
+func (c *PayloadCache) getOrCreateLocked(key string) *CapturedPayload {
+	if p, ok := c.entries[key]; ok {
+		return p
+	}
+	if len(c.entries) >= c.maxItems {
+		c.evictExpiredLocked(time.Now())
+	}
+	p := &CapturedPayload{
+		CreatedAt: time.Now(),
+	}
+	c.entries[key] = p
+	return p
+}
+
+func (c *PayloadCache) evictExpiredLocked(now time.Time) {
+	cutoff := now.Add(-c.ttl)
+	for k, v := range c.entries {
+		if v.CreatedAt.Before(cutoff) {
+			delete(c.entries, k)
+		}
+	}
+	for len(c.entries) >= c.maxItems {
+		for k := range c.entries {
+			delete(c.entries, k)
+			break
+		}
+	}
+}
+
+// RecordRequest stores request headers and body if not already captured from before-auth.
+func (c *PayloadCache) RecordRequest(req RequestInterceptRequest, isBefore bool) {
+	key := correlationKey(req.TraceID, req.RequestID, req.Metadata)
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	p := c.getOrCreateLocked(key)
+	if req.SourceFormat != "" && p.SourceFormat == "" {
+		p.SourceFormat = req.SourceFormat
+	}
+	if req.RequestedModel != "" && p.RequestedModel == "" {
+		p.RequestedModel = req.RequestedModel
+	} else if req.Model != "" && p.RequestedModel == "" {
+		p.RequestedModel = req.Model
+	}
+	if req.Stream {
+		p.IsStream = true
+	}
+	if p.Protocol == "" || p.Protocol == parser.ProtocolOther {
+		p.Protocol = protocolFromFormat(p.SourceFormat)
+	}
+	if isBefore || len(p.RequestBody) == 0 {
+		if req.Headers != nil {
+			p.RequestHeaders = req.Headers.Clone()
+		}
+		if len(req.Body) > 0 {
+			p.RequestBody = cloneBounded(req.Body, c.maxBytes)
+		}
+	}
+}
+
+// RecordResponse captures a non-streaming execution response.
+func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) {
+	key := correlationKey("", resp.RequestID, resp.Metadata)
+	if key == "" {
+		return
+	}
+	if resp.Kind != "" && resp.Kind != "execution" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	p := c.getOrCreateLocked(key)
+	if resp.SourceFormat != "" && p.SourceFormat == "" {
+		p.SourceFormat = resp.SourceFormat
+	}
+	if p.Protocol == "" || p.Protocol == parser.ProtocolOther {
+		p.Protocol = protocolFromFormat(p.SourceFormat)
+	}
+	if resp.StatusCode > 0 {
+		p.StatusCode = resp.StatusCode
+	}
+	if resp.ResponseHeaders != nil {
+		p.ResponseHeaders = resp.ResponseHeaders.Clone()
+	}
+	if len(p.RequestBody) == 0 && len(resp.OriginalRequest) > 0 {
+		p.RequestBody = cloneBounded(resp.OriginalRequest, c.maxBytes)
+	}
+	if p.RequestHeaders == nil && resp.RequestHeaders != nil {
+		p.RequestHeaders = resp.RequestHeaders.Clone()
+	}
+	p.ResponseBuf.Reset()
+	p.RespTruncated = appendBounded(&p.ResponseBuf, resp.Body, c.maxBytes)
+}
+
+// RecordStreamChunk captures streaming headers (ChunkIndex < 0) and payload chunks (ChunkIndex >= 0).
+func (c *PayloadCache) RecordStreamChunk(chunk StreamChunkInterceptRequest) {
+	key := correlationKey("", chunk.RequestID, chunk.Metadata)
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	p := c.getOrCreateLocked(key)
+	p.IsStream = true
+	if chunk.SourceFormat != "" && p.SourceFormat == "" {
+		p.SourceFormat = chunk.SourceFormat
+	}
+	if p.Protocol == "" || p.Protocol == parser.ProtocolOther {
+		p.Protocol = protocolFromFormat(p.SourceFormat)
+	}
+	if p.StreamParser == nil {
+		p.StreamParser = parser.NewBoundedStreamParser(p.Protocol, c.maxBytes)
+	}
+	if chunk.ChunkIndex < 0 {
+		if chunk.ResponseHeaders != nil {
+			p.ResponseHeaders = chunk.ResponseHeaders.Clone()
+		}
+		if len(p.RequestBody) == 0 && len(chunk.OriginalRequest) > 0 {
+			p.RequestBody = cloneBounded(chunk.OriginalRequest, c.maxBytes)
+		}
+		if p.RequestHeaders == nil && chunk.RequestHeaders != nil {
+			p.RequestHeaders = chunk.RequestHeaders.Clone()
+		}
+		if p.StatusCode == 0 {
+			p.StatusCode = http.StatusOK
+		}
+		return
+	}
+
+	if len(chunk.Body) > 0 {
+		if appendBounded(&p.ResponseBuf, chunk.Body, c.maxBytes) {
+			p.RespTruncated = true
+		}
+		if chunk.Body[len(chunk.Body)-1] != '\n' {
+			_ = appendBounded(&p.ResponseBuf, []byte("\n"), c.maxBytes)
+		}
+		c.feedStreamChunk(p, chunk.Body)
+	}
+}
+
+func (c *PayloadCache) feedStreamChunk(p *CapturedPayload, chunk []byte) {
+	if !p.SkipStreamLine && p.LineBuf.Len() == 0 && len(chunk) <= c.maxBytes &&
+		!bytes.ContainsRune(chunk, '\n') && bytes.HasPrefix(bytes.TrimSpace(chunk), []byte("{")) && json.Valid(chunk) {
+		p.StreamParser.FeedLine(chunk)
+		return
+	}
+	for len(chunk) > 0 {
+		line, tail, complete := bytes.Cut(chunk, []byte("\n"))
+		if !p.SkipStreamLine {
+			p.SkipStreamLine = appendBounded(&p.LineBuf, line, c.maxBytes)
+		}
+		if !complete {
+			return
+		}
+		if !p.SkipStreamLine {
+			p.StreamParser.FeedLine(p.LineBuf.Bytes())
+		}
+		p.LineBuf.Reset()
+		p.SkipStreamLine = false
+		chunk = tail
+	}
+}
+
+func finalizeCapturedLocked(p *CapturedPayload, maxBytes int) parser.ParsedResponse {
+	if p == nil {
+		return parser.ParsedResponse{}
+	}
+	rawResp := p.ResponseBuf.Bytes()
+	if !p.IsStream && p.ResponseHeaders != nil && strings.Contains(strings.ToLower(p.ResponseHeaders.Get("Content-Encoding")), "gzip") {
+		if gunzipped, err := gunzipBytes(rawResp, maxBytes); err == nil {
+			rawResp = gunzipped
+		}
+	}
+
+	if p.StreamParser != nil {
+		if !p.SkipStreamLine && p.LineBuf.Len() > 0 {
+			p.StreamParser.FeedLine(p.LineBuf.Bytes())
+			p.LineBuf.Reset()
+		}
+		return p.StreamParser.Finish()
+	}
+	if len(rawResp) > 0 {
+		return parser.ParseNonStreaming(p.Protocol, rawResp)
+	}
+	return parser.ParsedResponse{}
+}
+
+// Snapshot reads the current captured payload for key without deleting it.
+func (c *PayloadCache) Snapshot(key string) (*CapturedPayload, parser.ParsedResponse) {
+	if key == "" {
+		return nil, parser.ParsedResponse{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p, ok := c.entries[key]
+	if !ok || p == nil {
+		return nil, parser.ParsedResponse{}
+	}
+	parsed := finalizeCapturedLocked(p, c.maxBytes)
+	cp := &CapturedPayload{
+		CreatedAt:       p.CreatedAt,
+		LogID:           p.LogID,
+		Completed:       p.Completed,
+		SourceFormat:    p.SourceFormat,
+		RequestedModel:  p.RequestedModel,
+		Protocol:        p.Protocol,
+		IsStream:        p.IsStream,
+		RequestHeaders:  p.RequestHeaders.Clone(),
+		RequestBody:     append([]byte(nil), p.RequestBody...),
+		StatusCode:      p.StatusCode,
+		ResponseHeaders: p.ResponseHeaders.Clone(),
+		RespTruncated:   p.RespTruncated,
+	}
+	cp.ResponseBuf.Write(p.ResponseBuf.Bytes())
+	return cp, parsed
+}
+
+// AttachLogID links an inserted DB row ID to the in-flight cache entry.
+// If request.complete has already fired, it cleans up the entry immediately.
+func (c *PayloadCache) AttachLogID(key string, logID int64) {
+	if key == "" || logID <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p, ok := c.entries[key]
+	if !ok || p == nil {
+		return
+	}
+	p.LogID = logID
+	if p.Completed {
+		delete(c.entries, key)
+	}
+}
+
+// Complete marks a request as finished (called from request.complete), deletes the cache entry
+// if AttachLogID already ran, and returns the final snapshot + logID so trailing chunks can be flushed.
+func (c *PayloadCache) Complete(traceID, requestID string, meta map[string]any) (int64, *CapturedPayload, parser.ParsedResponse) {
+	key := correlationKey(traceID, requestID, meta)
+	if key == "" {
+		return 0, nil, parser.ParsedResponse{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	p, ok := c.entries[key]
+	if !ok || p == nil {
+		return 0, nil, parser.ParsedResponse{}
+	}
+	p.Completed = true
+	parsed := finalizeCapturedLocked(p, c.maxBytes)
+	logID := p.LogID
+	var cp *CapturedPayload
+	if logID > 0 {
+		cp = &CapturedPayload{
+			CreatedAt:       p.CreatedAt,
+			LogID:           logID,
+			SourceFormat:    p.SourceFormat,
+			RequestedModel:  p.RequestedModel,
+			Protocol:        p.Protocol,
+			IsStream:        p.IsStream,
+			RequestHeaders:  p.RequestHeaders.Clone(),
+			RequestBody:     append([]byte(nil), p.RequestBody...),
+			StatusCode:      p.StatusCode,
+			ResponseHeaders: p.ResponseHeaders.Clone(),
+			RespTruncated:   p.RespTruncated,
+		}
+		cp.ResponseBuf.Write(p.ResponseBuf.Bytes())
+		delete(c.entries, key)
+	}
+	return logID, cp, parsed
+}
+
+func protocolFromFormat(format string) parser.Protocol {
+	f := strings.ToLower(strings.TrimSpace(format))
+	switch {
+	case strings.Contains(f, "claude") || strings.Contains(f, "anthropic"):
+		return parser.ProtocolAnthropic
+	case strings.Contains(f, "openai-response") || strings.Contains(f, "responses"):
+		return parser.ProtocolOpenAIResponses
+	case strings.Contains(f, "openai") || strings.Contains(f, "codex"):
+		return parser.ProtocolOpenAIChat
+	case strings.Contains(f, "gemini") || strings.Contains(f, "antigravity"):
+		return parser.ProtocolGemini
+	default:
+		return parser.ProtocolOther
+	}
+}
+
+func protocolPath(p parser.Protocol) string {
+	switch p {
+	case parser.ProtocolAnthropic:
+		return "/v1/messages"
+	case parser.ProtocolOpenAIResponses:
+		return "/v1/responses"
+	case parser.ProtocolOpenAIChat:
+		return "/v1/chat/completions"
+	case parser.ProtocolGemini:
+		return "/v1beta/models:generateContent"
+	default:
+		return "/v1/chat/completions"
+	}
+}
+
+func cloneBounded(b []byte, limit int) []byte {
+	if len(b) > limit {
+		return append([]byte(nil), b[:limit]...)
+	}
+	return append([]byte(nil), b...)
+}
+
+func appendBounded(buf *bytes.Buffer, chunk []byte, limit int) bool {
+	if buf.Len() >= limit {
+		return true
+	}
+	rem := limit - buf.Len()
+	if len(chunk) <= rem {
+		buf.Write(chunk)
+		return false
+	}
+	buf.Write(chunk[:rem])
+	return true
+}
+
+func gunzipBytes(b []byte, limit int) ([]byte, error) {
+	gr, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	defer gr.Close()
+	body, err := io.ReadAll(io.LimitReader(gr, int64(limit)+1))
+	if len(body) > limit {
+		return nil, fmt.Errorf("decompressed response exceeds capture limit")
+	}
+	return body, err
+}
+
+func maskSecret(s string) string {
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 8 {
+		return "***"
+	}
+	if len(s) <= 14 {
+		return s[:3] + "..." + s[len(s)-3:]
+	}
+	return s[:7] + "..." + s[len(s)-4:]
+}
+
+func serializeHeaders(h http.Header, redact bool) string {
+	if len(h) == 0 {
+		return "{}"
+	}
+	m := make(map[string]string, len(h))
+	for k, vv := range h {
+		val := strings.Join(vv, ", ")
+		if redact {
+			lk := strings.ToLower(k)
+			if lk == "authorization" || lk == "x-api-key" || lk == "x-goog-api-key" || lk == "proxy-authorization" || lk == "cookie" || lk == "set-cookie" {
+				if lk == "authorization" && strings.HasPrefix(strings.ToLower(val), "bearer ") {
+					val = "Bearer " + maskSecret(strings.TrimSpace(val[7:]))
+				} else {
+					val = maskSecret(val)
+				}
+			}
+		}
+		m[k] = val
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
