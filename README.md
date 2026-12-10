@@ -50,6 +50,12 @@ plugins:
 
 Plugin lưu nội dung request và response đã capture vào SQLite, gồm prompt, code và kết quả tool. Mặc định plugin che các header xác thực thông dụng, giới hạn kích thước payload lưu và dọn log theo thời hạn cấu hình. Giữ file SQLite ngoài Git và chỉ cấp quyền Management API cho người được phép xem log.
 
+## Bản phát hành
+
+[GitHub Releases](https://github.com/Hungs20/cpa-coding/releases/latest) cung cấp
+ZIP cho macOS, Linux và Windows, mỗi hệ có bản AMD64 và ARM64. File
+`checksums.txt` chứa SHA-256 của sáu ZIP để CLIProxyAPI Plugin Store kiểm tra.
+
 ## Build thủ công
 
 ```bash

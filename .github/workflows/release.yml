@@ -34,6 +34,10 @@ jobs:
             goos: windows
             goarch: amd64
             ext: dll
+          - runner: windows-11-arm
+            goos: windows
+            goarch: arm64
+            ext: dll
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -45,6 +49,30 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Set up native Windows ARM64 C compiler
+        if: matrix.goos == 'windows' && matrix.goarch == 'arm64'
+        shell: pwsh
+        env:
+          LLVM_MINGW_VERSION: '20260616'
+          LLVM_MINGW_SHA256: '312593669435bd0bfc1a43ac3fba23c8b27e0610bade88b2738e5a01702a99ba'
+        run: |
+          $version = $env:LLVM_MINGW_VERSION
+          $toolchain = "llvm-mingw-$version-ucrt-aarch64"
+          $archive = Join-Path $env:RUNNER_TEMP "$toolchain.zip"
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$toolchain.zip"
+          curl.exe --fail --silent --show-error --location --retry 3 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw "Could not download LLVM-MinGW" }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:LLVM_MINGW_SHA256) {
+            throw "LLVM-MinGW checksum mismatch"
+          }
+          tar -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "Could not extract LLVM-MinGW" }
+          $bin = Join-Path $env:RUNNER_TEMP "$toolchain/bin"
+          if (-not (Test-Path (Join-Path $bin 'aarch64-w64-mingw32-clang.exe'))) {
+            throw "Windows ARM64 compiler not found"
+          }
+          $bin >> $env:GITHUB_PATH
+          'CC=aarch64-w64-mingw32-clang' >> $env:GITHUB_ENV
       - name: Build dashboard
         working-directory: web
         run: |
@@ -70,6 +98,24 @@ jobs:
           library="cpa-coding.${EXT}"
           archive="dist/cpa-coding_${version}_${GOOS}_${GOARCH}.zip"
           go build -buildmode=c-shared -ldflags="-s -w -X cpadashboard/internal/v8plugin.Version=${version}" -o "$library" .
+          if [[ "$GOOS/$GOARCH" == windows/arm64 ]]; then
+            llvm-readobj --file-headers "$library" | grep -F 'IMAGE_FILE_MACHINE_ARM64'
+            cat > dist/load-plugin.c <<'C'
+          #include <windows.h>
+          #include <stdio.h>
+
+          int main(void) {
+              HMODULE plugin = LoadLibraryA(".\\cpa-coding.dll");
+              if (!plugin || !GetProcAddress(plugin, "cliproxy_plugin_init")) {
+                  fprintf(stderr, "Could not load plugin ABI export: %lu\n", GetLastError());
+                  return 1;
+              }
+              return 0;
+          }
+          C
+            "$CC" dist/load-plugin.c -o dist/load-plugin.exe
+            ./dist/load-plugin.exe
+          fi
           python -m zipfile -c "$archive" "$library"
       - uses: actions/upload-artifact@v4
         with:
@@ -89,11 +135,22 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Publish zipped libraries and checksums
+        shell: bash
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum cpa-coding_*.zip > checksums.txt
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          archives=()
+          for os in darwin linux windows; do
+            for arch in amd64 arm64; do
+              archive="cpa-coding_${version}_${os}_${arch}.zip"
+              test -s "$archive"
+              archives+=("$archive")
+            done
+          done
+          sha256sum "${archives[@]}" > checksums.txt
           sha256sum -c checksums.txt
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "CPACoding $GITHUB_REF_NAME" --generate-notes cpa-coding_*.zip checksums.txt
+            --title "CPACoding $GITHUB_REF_NAME" --generate-notes "${archives[@]}" checksums.txt
