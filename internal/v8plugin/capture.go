@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -288,6 +289,36 @@ func (c *PayloadCache) findByRequestBodyLocked(reqBody []byte) *CapturedPayload 
 	return best
 }
 
+func (c *PayloadCache) findSinglePendingLocked(model string) *CapturedPayload {
+	cutoff := time.Now().Add(-5 * time.Minute)
+	seen := make(map[*CapturedPayload]struct{}, len(c.entries))
+	var allPending []*CapturedPayload
+	var modelPending []*CapturedPayload
+	for _, p := range c.entries {
+		if p == nil {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		if p.ResponseBuf.Len() > 0 || p.CreatedAt.Before(cutoff) {
+			continue
+		}
+		allPending = append(allPending, p)
+		if model != "" && strings.EqualFold(p.RequestedModel, model) {
+			modelPending = append(modelPending, p)
+		}
+	}
+	if model != "" && len(modelPending) == 1 {
+		return modelPending[0]
+	}
+	if len(allPending) == 1 {
+		return allPending[0]
+	}
+	return nil
+}
+
 // RecordResponse captures a non-streaming response and returns a snapshot if LogID is already attached.
 func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) (int64, *CapturedPayload, parser.ParsedResponse) {
 	keys := correlationKeys(resp.TraceID, resp.RequestID, resp.Metadata)
@@ -299,12 +330,33 @@ func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) (int64, *Ca
 	defer c.mu.Unlock()
 
 	var p *CapturedPayload
-	if len(keys) > 0 {
-		p = c.getOrCreateMultiLocked(keys)
-	} else {
+	for _, k := range keys {
+		if entry, ok := c.entries[k]; ok && entry != nil {
+			p = entry
+			break
+		}
+	}
+	if p == nil {
 		p = c.findByRequestBodyLocked(reqBody)
 	}
 	if p == nil {
+		p = c.findSinglePendingLocked(resp.Model)
+	}
+	if p != nil && len(keys) > 0 {
+		for _, k := range keys {
+			c.entries[k] = p
+			appendUniqueKey(&p.Keys, k)
+		}
+	}
+	if p == nil && len(keys) > 0 {
+		p = c.getOrCreateMultiLocked(keys)
+	}
+	body := resp.Body
+	if len(body) == 0 {
+		body = resp.Payload
+	}
+	if p == nil {
+		log.Printf("[cpa-coding] RecordResponse unmatched: keys=%v model=%q reqBodyLen=%d respBodyLen=%d cacheEntries=%d", keys, resp.Model, len(reqBody), len(body), len(c.entries))
 		return 0, nil, parser.ParsedResponse{}
 	}
 	if resp.Kind != "" && resp.Kind != "execution" && p.ResponseBuf.Len() > 0 {
@@ -330,10 +382,6 @@ func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) (int64, *Ca
 	}
 	if p.RequestHeaders == nil && resp.RequestHeaders != nil {
 		p.RequestHeaders = resp.RequestHeaders.Clone()
-	}
-	body := resp.Body
-	if len(body) == 0 {
-		body = resp.Payload
 	}
 	if len(body) > 0 {
 		p.ResponseBuf.Reset()
@@ -374,6 +422,15 @@ func (c *PayloadCache) RecordFallbackStream(
 	}
 	if p == nil {
 		p = c.findByRequestBodyLocked(reqBody)
+	}
+	if p == nil {
+		p = c.findSinglePendingLocked("")
+	}
+	if p != nil && len(keys) > 0 {
+		for _, k := range keys {
+			c.entries[k] = p
+			appendUniqueKey(&p.Keys, k)
+		}
 	}
 	if p == nil && len(keys) > 0 {
 		p = c.getOrCreateMultiLocked(keys)

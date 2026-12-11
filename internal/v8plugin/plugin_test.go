@@ -865,3 +865,110 @@ func TestComboExecutorCompletesAfterRequestComplete(t *testing.T) {
 		t.Fatalf("expected cache entries to be cleaned up after flush, got %d", remaining)
 	}
 }
+
+func TestRecordResponseFallbackMismatchedIDAndSinglePending(t *testing.T) {
+	inst := &Instance{
+		cfg:         DefaultConfig(),
+		cache:       NewPayloadCache(2048),
+		flow:        NewFlowTracker(),
+		comboHealth: NewComboHealthTracker(),
+	}
+	cfg := DefaultConfig()
+	cfg.DBPath = filepath.Join(t.TempDir(), "fallback_lookup.db")
+	cfg.PricingURL = "http://127.0.0.1:1/unreachable"
+	if err := inst.apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer inst.handleShutdown()
+
+	fetchDetail := func(id string) map[string]any {
+		detReq, _ := json.Marshal(ManagementRequest{
+			Method: http.MethodGet,
+			Path:   APIBasePath + "/request",
+			Query:  url.Values{"id": {id}},
+		})
+		detRaw, _ := inst.HandleCall("management.handle", detReq)
+		var detEnv Envelope
+		var detResp ManagementResponse
+		_ = json.Unmarshal(detRaw, &detEnv)
+		_ = json.Unmarshal(detEnv.Result, &detResp)
+		var detail map[string]any
+		_ = json.Unmarshal(detResp.Body, &detail)
+		return detail
+	}
+
+	// 1. Mismatched non-empty RequestID still matches via OriginalRequest body fallback
+	reqBody1 := []byte(`{"model":"cheepest","messages":[{"role":"user","content":"mismatch id"}]}`)
+	reqBefore1, _ := json.Marshal(RequestInterceptRequest{
+		RequestID:    "req-orig-1",
+		TraceID:      "trace-orig-1",
+		SourceFormat: "openai",
+		Model:        "cheepest",
+		Body:         reqBody1,
+	})
+	_, _ = inst.HandleCall("request.intercept_before", reqBefore1)
+
+	respAfter1, _ := json.Marshal(ResponseInterceptRequest{
+		Kind:            "execution",
+		RequestID:       "different-exec-req-id",
+		SourceFormat:    "openai",
+		OriginalRequest: reqBody1,
+		StatusCode:      200,
+		Body:            []byte(`{"id":"resp_m1","model":"gpt-6-luna","choices":[{"message":{"role":"assistant","content":"Mismatch ID OK"}}]}`),
+	})
+	_, _ = inst.HandleCall("response.intercept_after", respAfter1)
+
+	usage1, _ := json.Marshal(UsageRecord{
+		RequestID:   "usage-m1",
+		TraceID:     "trace-orig-1",
+		Provider:    "codex",
+		Model:       "gpt-6-luna",
+		RequestedAt: time.Now().UTC(),
+		Detail:      UsageDetail{InputTokens: 10, OutputTokens: 3, TotalTokens: 13},
+	})
+	_, _ = inst.HandleCall("usage.handle", usage1)
+	comp1, _ := json.Marshal(RequestCompletion{RequestID: "req-orig-1", TraceID: "trace-orig-1", StatusCode: 200})
+	_, _ = inst.HandleCall("request.complete", comp1)
+
+	d1 := fetchDetail("1")
+	if !strings.Contains(d1["response_body"].(string), "Mismatch ID OK") || d1["response_text"] != "Mismatch ID OK" {
+		t.Fatalf("expected mismatched RequestID body fallback to match, got body=%v text=%v", d1["response_body"], d1["response_text"])
+	}
+
+	// 2. Mutated OriginalRequest (no exact byte match, no matching keys) matches single pending entry
+	reqBefore2, _ := json.Marshal(RequestInterceptRequest{
+		RequestID:    "req-orig-2",
+		TraceID:      "trace-orig-2",
+		SourceFormat: "openai",
+		Model:        "cheepest",
+		Body:         []byte(`{"model":"cheepest","messages":[{"role":"user","content":"tìm x"}]}`),
+	})
+	_, _ = inst.HandleCall("request.intercept_before", reqBefore2)
+
+	respAfter2, _ := json.Marshal(ResponseInterceptRequest{
+		Kind:            "execution",
+		SourceFormat:    "openai",
+		Model:           "cheepest",
+		OriginalRequest: []byte(`{"model":"cheepest","messages":[{"role":"user","content":"t\u00ecm x"}]}`), // mutated JSON escaping
+		StatusCode:      200,
+		Body:            []byte(`{"id":"resp_m2","model":"gpt-6-luna","choices":[{"message":{"role":"assistant","content":"Single Pending OK"}}]}`),
+	})
+	_, _ = inst.HandleCall("response.intercept_after", respAfter2)
+
+	usage2, _ := json.Marshal(UsageRecord{
+		RequestID:   "usage-m2",
+		TraceID:     "trace-orig-2",
+		Provider:    "codex",
+		Model:       "gpt-6-luna",
+		RequestedAt: time.Now().UTC(),
+		Detail:      UsageDetail{InputTokens: 10, OutputTokens: 3, TotalTokens: 13},
+	})
+	_, _ = inst.HandleCall("usage.handle", usage2)
+	comp2, _ := json.Marshal(RequestCompletion{RequestID: "req-orig-2", TraceID: "trace-orig-2", StatusCode: 200})
+	_, _ = inst.HandleCall("request.complete", comp2)
+
+	d2 := fetchDetail("2")
+	if !strings.Contains(d2["response_body"].(string), "Single Pending OK") || d2["response_text"] != "Single Pending OK" {
+		t.Fatalf("expected single pending fallback to match, got body=%v text=%v", d2["response_body"], d2["response_text"])
+	}
+}

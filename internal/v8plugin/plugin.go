@@ -449,7 +449,9 @@ func flushCapturedPayloads(st *store.Store, cfg PluginConfig, logID int64, captu
 		respBody += "\n... [truncated]"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = st.UpdateRequestPayloads(ctx, logID, reqHeaders, reqBody, respHeaders, respBody, wireParsed.ResponseText)
+	if err := st.UpdateRequestPayloads(ctx, logID, reqHeaders, reqBody, respHeaders, respBody, wireParsed.ResponseText); err != nil {
+		log.Printf("[cpa-coding] update request payloads id=%d failed: %v", logID, err)
+	}
 	cancel()
 }
 
