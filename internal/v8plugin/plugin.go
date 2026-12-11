@@ -684,8 +684,13 @@ func (p *Instance) handleUsage(payload []byte) ([]byte, error) {
 	})
 	if err != nil {
 		log.Printf("[cpa-coding] insert request log failed: %v", err)
-	} else if cache != nil && len(corrKeys) > 0 {
-		cache.AttachLogIDAny(corrKeys, insertedID)
+	} else {
+		if !rec.Failed && respBody == "" {
+			log.Printf("[cpa-coding] usage empty 2xx id=%d model=%q trace=%q req=%q captured=%v reqBodyLen=%d cacheLen=%d", insertedID, model, rec.TraceID, rec.RequestID, captured != nil, len(reqBody), cache.Len())
+		}
+		if cache != nil && len(corrKeys) > 0 {
+			cache.AttachLogIDAny(corrKeys, insertedID)
+		}
 	}
 
 	if flow != nil {

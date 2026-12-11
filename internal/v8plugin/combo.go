@@ -463,6 +463,7 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 					Metadata:        req.Metadata,
 				})
 				flushCapturedPayloads(st, cfg, logID, captured, wireParsed)
+				log.Printf("[cpa-coding] combo exec capture model=%q trace=%q req=%q meta=%v reqLen=%d respLen=%d logID=%d cacheLen=%d", req.Model, req.TraceID, req.RequestID, metaKeys(req.Metadata), len(reqBody), len(execResp.Body), logID, cache.Len())
 			}
 			return okEnvelope(ExecutorResponse{
 				Payload: execResp.Body,
@@ -954,6 +955,18 @@ func weightedPermutation(items []store.ComboTarget) []store.ComboTarget {
 		pool = append(pool[:chosen], pool[chosen+1:]...)
 	}
 	return out
+}
+
+func metaKeys(m map[string]any) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func isClientCanceled(status int, msg string) bool {

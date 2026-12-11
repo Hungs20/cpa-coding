@@ -59,6 +59,16 @@ func NewPayloadCache(maxBodyKB int) *PayloadCache {
 	}
 }
 
+// Len returns the number of active index keys in the cache.
+func (c *PayloadCache) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}
+
 func correlationKeys(traceID, requestID string, meta map[string]any) []string {
 	var keys []string
 	seen := make(map[string]struct{}, 4)
@@ -291,6 +301,7 @@ func (c *PayloadCache) findByRequestBodyLocked(reqBody []byte) *CapturedPayload 
 
 func (c *PayloadCache) findSinglePendingLocked(model string) *CapturedPayload {
 	cutoff := time.Now().Add(-5 * time.Minute)
+	recentCutoff := time.Now().Add(-2 * time.Minute)
 	seen := make(map[*CapturedPayload]struct{}, len(c.entries))
 	var allPending []*CapturedPayload
 	var modelPending []*CapturedPayload
@@ -310,11 +321,50 @@ func (c *PayloadCache) findSinglePendingLocked(model string) *CapturedPayload {
 			modelPending = append(modelPending, p)
 		}
 	}
-	if model != "" && len(modelPending) == 1 {
-		return modelPending[0]
+	pickBest := func(list []*CapturedPayload) *CapturedPayload {
+		if len(list) == 0 {
+			return nil
+		}
+		if len(list) == 1 {
+			return list[0]
+		}
+		var uncompleted []*CapturedPayload
+		for _, p := range list {
+			if !p.Completed {
+				uncompleted = append(uncompleted, p)
+			}
+		}
+		if len(uncompleted) == 1 {
+			return uncompleted[0]
+		}
+		candidates := uncompleted
+		if len(candidates) == 0 {
+			candidates = list
+		}
+		var newest *CapturedPayload
+		for _, p := range candidates {
+			if p.CreatedAt.After(recentCutoff) && (newest == nil || p.CreatedAt.After(newest.CreatedAt)) {
+				newest = p
+			}
+		}
+		return newest
+	}
+	if model != "" {
+		if m := pickBest(modelPending); m != nil {
+			return m
+		}
 	}
 	if len(allPending) == 1 {
 		return allPending[0]
+	}
+	var uncompletedAll []*CapturedPayload
+	for _, p := range allPending {
+		if !p.Completed {
+			uncompletedAll = append(uncompletedAll, p)
+		}
+	}
+	if len(uncompletedAll) == 1 {
+		return uncompletedAll[0]
 	}
 	return nil
 }
@@ -330,17 +380,26 @@ func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) (int64, *Ca
 	defer c.mu.Unlock()
 
 	var p *CapturedPayload
+	matchSource := "none"
 	for _, k := range keys {
 		if entry, ok := c.entries[k]; ok && entry != nil {
+			if entry.Completed && entry.ResponseBuf.Len() > 0 {
+				continue
+			}
 			p = entry
+			matchSource = "key"
 			break
 		}
 	}
 	if p == nil {
-		p = c.findByRequestBodyLocked(reqBody)
+		if p = c.findByRequestBodyLocked(reqBody); p != nil {
+			matchSource = "body"
+		}
 	}
 	if p == nil {
-		p = c.findSinglePendingLocked(resp.Model)
+		if p = c.findSinglePendingLocked(resp.Model); p != nil {
+			matchSource = "pending"
+		}
 	}
 	if p != nil && len(keys) > 0 {
 		for _, k := range keys {
@@ -350,6 +409,7 @@ func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) (int64, *Ca
 	}
 	if p == nil && len(keys) > 0 {
 		p = c.getOrCreateMultiLocked(keys)
+		matchSource = "new"
 	}
 	body := resp.Body
 	if len(body) == 0 {
@@ -386,6 +446,10 @@ func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) (int64, *Ca
 	if len(body) > 0 {
 		p.ResponseBuf.Reset()
 		p.RespTruncated = appendBounded(&p.ResponseBuf, body, c.maxBytes)
+	}
+
+	if matchSource != "key" {
+		log.Printf("[cpa-coding] RecordResponse matched=%s model=%q keys=%v logID=%d completed=%v reqLen=%d respLen=%d", matchSource, resp.Model, keys, p.LogID, p.Completed, len(reqBody), len(body))
 	}
 
 	if p.LogID > 0 {
