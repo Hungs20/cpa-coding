@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -627,5 +628,240 @@ func TestSnakeCaseAndComboExecutorCapture(t *testing.T) {
 	}
 	if d3["response_text"] != "Stream Combo OK" {
 		t.Fatalf("case 3 combo stream response_text unexpected: %v", d3["response_text"])
+	}
+}
+
+func TestCombo499NoCooldownAndFailedErrorCapture(t *testing.T) {
+	inst := &Instance{
+		cfg:         DefaultConfig(),
+		cache:       NewPayloadCache(2048),
+		flow:        NewFlowTracker(),
+		comboHealth: NewComboHealthTracker(),
+	}
+	cfg := DefaultConfig()
+	cfg.DBPath = filepath.Join(t.TempDir(), "combo_err.db")
+	cfg.PricingURL = "http://127.0.0.1:1/unreachable"
+	if err := inst.apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer inst.handleShutdown()
+
+	if err := inst.store.CreateComboRoute(context.Background(), store.ComboRoute{
+		Name:            "cheepest",
+		Strategy:        "priority",
+		CooldownSeconds: 60,
+		MaxAttempts:     2,
+		Enabled:         true,
+		Targets: []store.ComboTarget{
+			{Model: "primary-model", Provider: "codex"},
+			{Model: "backup-model", Provider: "openai"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateComboRoute: %v", err)
+	}
+
+	var attempts []string
+	var mode string
+	inst.SetHostCaller(func(method string, payload []byte) ([]byte, error) {
+		if method != "host.model.execute" {
+			return []byte(`{}`), nil
+		}
+		var req HostModelExecutionRequest
+		_ = json.Unmarshal(payload, &req)
+		attempts = append(attempts, req.Model)
+		if mode == "499" {
+			return nil, errors.New("Post \"https://upstream\": context canceled")
+		}
+		return json.Marshal(HostModelExecutionResponse{
+			StatusCode: http.StatusInternalServerError,
+			Body:       []byte(`{"error":{"message":"upstream boom"}}`),
+		})
+	})
+
+	// 1. Client cancellation (499) stops immediately without retrying backup-model or setting cooldown
+	mode = "499"
+	attempts = nil
+	exec499, _ := json.Marshal(ExecutorRequest{
+		Model:           "cheepest",
+		Format:          "openai",
+		SourceFormat:    "openai",
+		OriginalRequest: []byte(`{"model":"cheepest","messages":[{"role":"user","content":"cancel me"}]}`),
+	})
+	raw499, err := inst.HandleCall("executor.execute", exec499)
+	if err != nil {
+		t.Fatalf("executor.execute err: %v", err)
+	}
+	var env499 Envelope
+	if json.Unmarshal(raw499, &env499) != nil || env499.OK || env499.Error == nil {
+		t.Fatalf("expected error envelope for 499, got %s", string(raw499))
+	}
+	if env499.Error.HTTPStatus != 499 {
+		t.Fatalf("expected HTTPStatus 499, got %d", env499.Error.HTTPStatus)
+	}
+	if len(attempts) != 1 || attempts[0] != "primary-model" {
+		t.Fatalf("expected 499 not to retry backup target, got attempts=%v", attempts)
+	}
+	if rem := inst.comboHealth.CooldownRemaining("cheepest", targetHealthKey(store.ComboTarget{Model: "primary-model", Provider: "codex"})); rem > 0 {
+		t.Fatalf("expected no cooldown on 499, got %v", rem)
+	}
+
+	// 2. Upstream 500 across all targets captures error body into request_logs
+	mode = "500"
+	attempts = nil
+	errReqBody := []byte(`{"model":"cheepest","messages":[{"role":"user","content":"fail me"}]}`)
+	reqBefore, _ := json.Marshal(RequestInterceptRequest{
+		RequestID:    "req-err-1",
+		TraceID:      "trace-err-1",
+		SourceFormat: "openai",
+		Model:        "cheepest",
+		Body:         errReqBody,
+	})
+	_, _ = inst.HandleCall("request.intercept_before", reqBefore)
+
+	exec500, _ := json.Marshal(ExecutorRequest{
+		Model:           "cheepest",
+		Format:          "openai",
+		SourceFormat:    "openai",
+		OriginalRequest: append([]byte("  "), errReqBody...), // also exercises whitespace-tolerant body fallback
+	})
+	_, _ = inst.HandleCall("executor.execute", exec500)
+	if len(attempts) != 2 {
+		t.Fatalf("expected 2 attempts on 500, got %v", attempts)
+	}
+
+	usageErr, _ := json.Marshal(UsageRecord{
+		RequestID:   "usage-err-1",
+		TraceID:     "trace-err-1",
+		Provider:    "cpa-coding",
+		Model:       "cheepest",
+		Failed:      true,
+		Failure:     UsageFailure{StatusCode: 500, Body: `{"error":{"message":"upstream boom"}}`},
+		RequestedAt: time.Now().UTC(),
+	})
+	_, _ = inst.HandleCall("usage.handle", usageErr)
+	compErr, _ := json.Marshal(RequestCompletion{RequestID: "req-err-1", TraceID: "trace-err-1", StatusCode: 500})
+	_, _ = inst.HandleCall("request.complete", compErr)
+
+	detReq, _ := json.Marshal(ManagementRequest{
+		Method: http.MethodGet,
+		Path:   APIBasePath + "/request",
+		Query:  url.Values{"id": {"1"}},
+	})
+	detRaw, _ := inst.HandleCall("management.handle", detReq)
+	var detEnv Envelope
+	var detResp ManagementResponse
+	_ = json.Unmarshal(detRaw, &detEnv)
+	_ = json.Unmarshal(detEnv.Result, &detResp)
+	var detail map[string]any
+	_ = json.Unmarshal(detResp.Body, &detail)
+	if !strings.Contains(detail["response_body"].(string), "upstream boom") {
+		t.Fatalf("expected failed combo response_body to contain error JSON, got %v", detail["response_body"])
+	}
+}
+
+func TestComboExecutorCompletesAfterRequestComplete(t *testing.T) {
+	inst := &Instance{
+		cfg:         DefaultConfig(),
+		cache:       NewPayloadCache(2048),
+		flow:        NewFlowTracker(),
+		comboHealth: NewComboHealthTracker(),
+	}
+	cfg := DefaultConfig()
+	cfg.DBPath = filepath.Join(t.TempDir(), "race.db")
+	cfg.PricingURL = "http://127.0.0.1:1/unreachable"
+	if err := inst.apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer inst.handleShutdown()
+
+	if err := inst.store.CreateComboRoute(context.Background(), store.ComboRoute{
+		Name:     "cheepest",
+		Strategy: "priority",
+		Enabled:  true,
+		Targets: []store.ComboTarget{
+			{Model: "gpt-6-luna", Provider: "codex"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateComboRoute: %v", err)
+	}
+
+	reqBody := []byte(`{"model":"cheepest","messages":[{"role":"user","content":"race check"}]}`)
+	traceID := "trace-race-13"
+	reqID := "req-race-13"
+
+	// 1. request.intercept_before
+	reqBefore, _ := json.Marshal(RequestInterceptRequest{
+		RequestID:    reqID,
+		TraceID:      traceID,
+		SourceFormat: "openai",
+		Model:        "cheepest",
+		Body:         reqBody,
+	})
+	_, _ = inst.HandleCall("request.intercept_before", reqBefore)
+
+	// 2. Simulate host emitting usage.handle and request.complete BEFORE executor.execute returns
+	inst.SetHostCaller(func(method string, payload []byte) ([]byte, error) {
+		if method != "host.model.execute" {
+			return []byte(`{}`), nil
+		}
+		usageRec, _ := json.Marshal(UsageRecord{
+			RequestID:   "usage-race-13",
+			TraceID:     traceID,
+			Provider:    "codex",
+			Model:       "gpt-6-luna",
+			RequestedAt: time.Now().UTC(),
+			Detail:      UsageDetail{InputTokens: 15, OutputTokens: 5, TotalTokens: 20},
+		})
+		_, _ = inst.HandleCall("usage.handle", usageRec)
+
+		comp, _ := json.Marshal(RequestCompletion{RequestID: reqID, TraceID: traceID, StatusCode: 200})
+		_, _ = inst.HandleCall("request.complete", comp)
+
+		return json.Marshal(HostModelExecutionResponse{
+			StatusCode: http.StatusOK,
+			Headers:    http.Header{"Content-Type": []string{"application/json"}},
+			Body:       []byte(`{"id":"resp_race","model":"gpt-6-luna","choices":[{"message":{"role":"assistant","content":"Race OK"}}]}`),
+		})
+	})
+
+	execPayload, _ := json.Marshal(ExecutorRequest{
+		Model:           "cheepest",
+		Format:          "openai",
+		SourceFormat:    "openai",
+		OriginalRequest: reqBody,
+	})
+	raw, err := inst.HandleCall("executor.execute", execPayload)
+	if err != nil {
+		t.Fatalf("executor.execute err: %v", err)
+	}
+	var execEnv Envelope
+	if json.Unmarshal(raw, &execEnv) != nil || !execEnv.OK {
+		t.Fatalf("executor.execute failed: %s", string(raw))
+	}
+
+	detReq, _ := json.Marshal(ManagementRequest{
+		Method: http.MethodGet,
+		Path:   APIBasePath + "/request",
+		Query:  url.Values{"id": {"1"}},
+	})
+	detRaw, _ := inst.HandleCall("management.handle", detReq)
+	var detEnv Envelope
+	var detResp ManagementResponse
+	_ = json.Unmarshal(detRaw, &detEnv)
+	_ = json.Unmarshal(detEnv.Result, &detResp)
+	var detail map[string]any
+	_ = json.Unmarshal(detResp.Body, &detail)
+	if !strings.Contains(detail["response_body"].(string), "Race OK") {
+		t.Fatalf("expected late combo response_body after request.complete, got %v", detail["response_body"])
+	}
+	if detail["response_text"] != "Race OK" {
+		t.Fatalf("expected late combo response_text after request.complete, got %v", detail["response_text"])
+	}
+	// Verify cache entry was cleaned up after flushing
+	inst.cache.mu.Lock()
+	remaining := len(inst.cache.entries)
+	inst.cache.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected cache entries to be cleaned up after flush, got %d", remaining)
 	}
 }

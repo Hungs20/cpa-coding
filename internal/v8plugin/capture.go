@@ -276,10 +276,10 @@ func (c *PayloadCache) findByRequestBodyLocked(reqBody []byte) *CapturedPayload 
 			continue
 		}
 		seen[p] = struct{}{}
-		if p.Completed || p.ResponseBuf.Len() > 0 || len(p.RequestBody) == 0 {
+		if p.ResponseBuf.Len() > 0 || len(p.RequestBody) == 0 {
 			continue
 		}
-		if bytes.Equal(p.RequestBody, target) {
+		if bytes.Equal(p.RequestBody, target) || bytes.Equal(bytes.TrimSpace(p.RequestBody), bytes.TrimSpace(target)) {
 			if best == nil || p.CreatedAt.After(best.CreatedAt) {
 				best = p
 			}
@@ -343,7 +343,11 @@ func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) (int64, *Ca
 	if p.LogID > 0 {
 		parsed := finalizeCapturedLocked(p, c.maxBytes)
 		cp := cloneCapturedSnapshot(p, p.LogID)
-		return p.LogID, cp, parsed
+		logID := p.LogID
+		if p.Completed && p.ResponseBuf.Len() > 0 {
+			c.deletePayloadLocked(p)
+		}
+		return logID, cp, parsed
 	}
 	return 0, nil, parser.ParsedResponse{}
 }
@@ -410,7 +414,11 @@ func (c *PayloadCache) RecordFallbackStream(
 	if p.LogID > 0 {
 		parsed := finalizeCapturedLocked(p, c.maxBytes)
 		cp := cloneCapturedSnapshot(p, p.LogID)
-		return p.LogID, cp, parsed
+		logID := p.LogID
+		if p.Completed && p.ResponseBuf.Len() > 0 {
+			c.deletePayloadLocked(p)
+		}
+		return logID, cp, parsed
 	}
 	return 0, nil, parser.ParsedResponse{}
 }
@@ -580,7 +588,7 @@ func (c *PayloadCache) AttachLogIDAny(keys []string, logID int64) {
 			continue
 		}
 		p.LogID = logID
-		if p.Completed {
+		if p.Completed && p.ResponseBuf.Len() > 0 {
 			c.deletePayloadLocked(p)
 		}
 		return
@@ -613,7 +621,9 @@ func (c *PayloadCache) Complete(traceID, requestID string, meta map[string]any) 
 	var cp *CapturedPayload
 	if logID > 0 {
 		cp = cloneCapturedSnapshot(p, logID)
-		c.deletePayloadLocked(p)
+		if p.ResponseBuf.Len() > 0 {
+			c.deletePayloadLocked(p)
+		}
 	}
 	return logID, cp, parsed
 }

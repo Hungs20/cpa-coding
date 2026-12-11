@@ -416,6 +416,13 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 		rawResp, callErr := caller("host.model.execute", hostReqBytes)
 		if callErr != nil {
 			envErr := toEnvelopeError(callErr)
+			if isClientCanceled(envErr.HTTPStatus, envErr.Message) {
+				envErr.HTTPStatus = 499
+				lastErr = envErr
+				recordAttempt(499, envErr.Code)
+				log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s canceled by client", route.Name, route.Strategy, i, target.Model)
+				break
+			}
 			lastErr = envErr
 			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
 			tracker.RecordFailure(route.Name, healthKey, envErr.HTTPStatus, envErr.Message, route.CooldownSeconds)
@@ -464,6 +471,12 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 		}
 
 		lastErr = formatRetryError(execResp.StatusCode, execResp.Body)
+		if isClientCanceled(execResp.StatusCode, lastErr.Message) {
+			lastErr.HTTPStatus = 499
+			recordAttempt(499, lastErr.Code)
+			log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s returned HTTP 499 (client canceled)", route.Name, route.Strategy, i, target.Model)
+			break
+		}
 		recordAttempt(lastErr.HTTPStatus, lastErr.Code)
 		tracker.RecordFailure(route.Name, healthKey, execResp.StatusCode, lastErr.Message, route.CooldownSeconds)
 		log.Printf("[cpa-coding] combo %q (%s) target[%d]=%s returned HTTP %d", route.Name, route.Strategy, i, target.Model, execResp.StatusCode)
@@ -475,6 +488,25 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 
 	if lastErr == nil {
 		lastErr = &EnvelopeError{Code: "combo_exhausted", Message: "all combo targets failed", HTTPStatus: http.StatusBadGateway}
+	}
+	p.mu.RLock()
+	cache := p.cache
+	cfg := p.cfg
+	p.mu.RUnlock()
+	if cache != nil && lastErr.Message != "" {
+		logID, captured, wireParsed := cache.RecordResponse(ResponseInterceptRequest{
+			Kind:            "execution",
+			RequestID:       req.RequestID,
+			TraceID:         req.TraceID,
+			SourceFormat:    req.SourceFormat,
+			Model:           req.Model,
+			RequestHeaders:  req.Headers,
+			OriginalRequest: reqBody,
+			Body:            []byte(lastErr.Message),
+			StatusCode:      lastErr.HTTPStatus,
+			Metadata:        req.Metadata,
+		})
+		flushCapturedPayloads(st, cfg, logID, captured, wireParsed)
 	}
 	return marshalEnvelopeError(lastErr), nil
 }
@@ -556,6 +588,13 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 		rawOpen, callErr := caller("host.model.execute_stream", hostReqBytes)
 		if callErr != nil {
 			envErr := toEnvelopeError(callErr)
+			if isClientCanceled(envErr.HTTPStatus, envErr.Message) {
+				envErr.HTTPStatus = 499
+				lastErr = envErr
+				recordAttempt(499, envErr.Code)
+				log.Printf("[cpa-coding] combo stream %q (%s) target[%d]=%s canceled by client", route.Name, route.Strategy, i, target.Model)
+				break
+			}
 			lastErr = envErr
 			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
 			tracker.RecordFailure(route.Name, healthKey, envErr.HTTPStatus, envErr.Message, route.CooldownSeconds)
@@ -581,6 +620,11 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 				Message:    fmt.Sprintf("combo target %s returned HTTP %d", target.Model, openResp.StatusCode),
 				HTTPStatus: openResp.StatusCode,
 			}
+			if isClientCanceled(openResp.StatusCode, lastErr.Message) {
+				lastErr.HTTPStatus = 499
+				recordAttempt(499, lastErr.Code)
+				break
+			}
 			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
 			tracker.RecordFailure(route.Name, healthKey, openResp.StatusCode, lastErr.Message, route.CooldownSeconds)
 			if i+1 < len(attempts) && shouldRetryCombo(openResp.StatusCode, route.RetryStatuses, false) {
@@ -593,6 +637,11 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 		if err != nil {
 			closeHostModelStream(caller, openResp.StreamID)
 			lastErr = toEnvelopeError(err)
+			if isClientCanceled(lastErr.HTTPStatus, lastErr.Message) {
+				lastErr.HTTPStatus = 499
+				recordAttempt(499, lastErr.Code)
+				break
+			}
 			recordAttempt(lastErr.HTTPStatus, lastErr.Code)
 			tracker.RecordFailure(route.Name, healthKey, lastErr.HTTPStatus, lastErr.Message, route.CooldownSeconds)
 			if shouldRetryCombo(lastErr.HTTPStatus, route.RetryStatuses, true) {
@@ -633,7 +682,11 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 			closePayload := HostStreamCloseRequest{StreamID: req.StreamID}
 			if err != nil {
 				detail := toEnvelopeError(err)
-				tracker.RecordFailure(route.Name, healthKey, detail.HTTPStatus, detail.Message, route.CooldownSeconds)
+				if isClientCanceled(detail.HTTPStatus, detail.Message) {
+					detail.HTTPStatus = 499
+				} else {
+					tracker.RecordFailure(route.Name, healthKey, detail.HTTPStatus, detail.Message, route.CooldownSeconds)
+				}
 				closePayload.Error = err.Error()
 				closePayload.ErrorDetail = detail
 			} else {
@@ -901,6 +954,14 @@ func weightedPermutation(items []store.ComboTarget) []store.ComboTarget {
 		pool = append(pool[:chosen], pool[chosen+1:]...)
 	}
 	return out
+}
+
+func isClientCanceled(status int, msg string) bool {
+	if status == 499 {
+		return true
+	}
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "context canceled") || strings.Contains(lower, "client closed")
 }
 
 func shouldRetryCombo(status int, retryStatuses []int, onUnknownErr bool) bool {
