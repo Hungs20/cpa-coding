@@ -78,12 +78,18 @@ func correlationKeys(traceID, requestID string, meta map[string]any) []string {
 		if t, ok := meta["trace_id"].(string); ok && strings.TrimSpace(t) != "" {
 			add("t:" + strings.TrimSpace(t))
 		}
+		if t, ok := meta["TraceID"].(string); ok && strings.TrimSpace(t) != "" {
+			add("t:" + strings.TrimSpace(t))
+		}
 	}
 	if r := strings.TrimSpace(requestID); r != "" {
 		add("r:" + r)
 	}
 	if meta != nil {
 		if r, ok := meta["request_id"].(string); ok && strings.TrimSpace(r) != "" {
+			add("r:" + strings.TrimSpace(r))
+		}
+		if r, ok := meta["RequestID"].(string); ok && strings.TrimSpace(r) != "" {
 			add("r:" + strings.TrimSpace(r))
 		}
 	}
@@ -255,16 +261,52 @@ func (c *PayloadCache) RecordRequest(req RequestInterceptRequest, isBefore bool)
 	}
 }
 
+func (c *PayloadCache) findByRequestBodyLocked(reqBody []byte) *CapturedPayload {
+	if len(reqBody) == 0 {
+		return nil
+	}
+	target := cloneBounded(reqBody, c.maxBytes)
+	seen := make(map[*CapturedPayload]struct{}, len(c.entries))
+	var best *CapturedPayload
+	for _, p := range c.entries {
+		if p == nil {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		if p.Completed || p.ResponseBuf.Len() > 0 || len(p.RequestBody) == 0 {
+			continue
+		}
+		if bytes.Equal(p.RequestBody, target) {
+			if best == nil || p.CreatedAt.After(best.CreatedAt) {
+				best = p
+			}
+		}
+	}
+	return best
+}
+
 // RecordResponse captures a non-streaming response and returns a snapshot if LogID is already attached.
 func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) (int64, *CapturedPayload, parser.ParsedResponse) {
 	keys := correlationKeys(resp.TraceID, resp.RequestID, resp.Metadata)
-	if len(keys) == 0 {
-		return 0, nil, parser.ParsedResponse{}
+	reqBody := resp.OriginalRequest
+	if len(reqBody) == 0 {
+		reqBody = resp.RequestBody
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	p := c.getOrCreateMultiLocked(keys)
+	var p *CapturedPayload
+	if len(keys) > 0 {
+		p = c.getOrCreateMultiLocked(keys)
+	} else {
+		p = c.findByRequestBodyLocked(reqBody)
+	}
+	if p == nil {
+		return 0, nil, parser.ParsedResponse{}
+	}
 	if resp.Kind != "" && resp.Kind != "execution" && p.ResponseBuf.Len() > 0 {
 		return 0, nil, parser.ParsedResponse{}
 	}
@@ -296,6 +338,73 @@ func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) (int64, *Ca
 	if len(body) > 0 {
 		p.ResponseBuf.Reset()
 		p.RespTruncated = appendBounded(&p.ResponseBuf, body, c.maxBytes)
+	}
+
+	if p.LogID > 0 {
+		parsed := finalizeCapturedLocked(p, c.maxBytes)
+		cp := cloneCapturedSnapshot(p, p.LogID)
+		return p.LogID, cp, parsed
+	}
+	return 0, nil, parser.ParsedResponse{}
+}
+
+// RecordFallbackStream captures streaming chunks when response.intercept_stream_chunk did not run (e.g., combo executor).
+func (c *PayloadCache) RecordFallbackStream(
+	traceID, requestID string,
+	meta map[string]any,
+	sourceFormat string,
+	reqBody []byte,
+	respHeaders http.Header,
+	chunks [][]byte,
+) (int64, *CapturedPayload, parser.ParsedResponse) {
+	keys := correlationKeys(traceID, requestID, meta)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var p *CapturedPayload
+	for _, k := range keys {
+		if entry, ok := c.entries[k]; ok && entry != nil {
+			p = entry
+			break
+		}
+	}
+	if p == nil {
+		p = c.findByRequestBodyLocked(reqBody)
+	}
+	if p == nil && len(keys) > 0 {
+		p = c.getOrCreateMultiLocked(keys)
+	}
+	if p == nil || p.ResponseBuf.Len() > 0 {
+		return 0, nil, parser.ParsedResponse{}
+	}
+
+	p.IsStream = true
+	if sourceFormat != "" && p.SourceFormat == "" {
+		p.SourceFormat = sourceFormat
+	}
+	if p.Protocol == "" || p.Protocol == parser.ProtocolOther {
+		p.Protocol = protocolFromFormat(p.SourceFormat)
+	}
+	if respHeaders != nil && len(p.ResponseHeaders) == 0 {
+		p.ResponseHeaders = respHeaders.Clone()
+	}
+	if p.StatusCode == 0 {
+		p.StatusCode = http.StatusOK
+	}
+	if p.StreamParser == nil {
+		p.StreamParser = parser.NewBoundedStreamParser(p.Protocol, c.maxBytes)
+	}
+	for _, ch := range chunks {
+		if len(ch) == 0 {
+			continue
+		}
+		if appendBounded(&p.ResponseBuf, ch, c.maxBytes) {
+			p.RespTruncated = true
+		}
+		if ch[len(ch)-1] != '\n' {
+			_ = appendBounded(&p.ResponseBuf, []byte("\n"), c.maxBytes)
+		}
+		c.feedStreamChunk(p, ch)
 	}
 
 	if p.LogID > 0 {

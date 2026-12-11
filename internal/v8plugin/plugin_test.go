@@ -1,6 +1,8 @@
 package v8plugin
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"cpadashboard/internal/store"
 )
 
 func TestV8PluginFullRPCLifecycleAndModelsDevSync(t *testing.T) {
@@ -402,5 +406,226 @@ func TestNonStreamingResponseCorrelationAndLateFlush(t *testing.T) {
 	}
 	if d3["response_text"] != "client kind ok" {
 		t.Fatalf("case 3 unexpected response_text: %v", d3["response_text"])
+	}
+}
+
+func TestSnakeCaseAndComboExecutorCapture(t *testing.T) {
+	inst := &Instance{
+		cfg:         DefaultConfig(),
+		cache:       NewPayloadCache(2048),
+		flow:        NewFlowTracker(),
+		comboHealth: NewComboHealthTracker(),
+	}
+	cfg := DefaultConfig()
+	cfg.DBPath = filepath.Join(t.TempDir(), "combo_capture.db")
+	cfg.PricingURL = "http://127.0.0.1:1/unreachable"
+	if err := inst.apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer inst.handleShutdown()
+
+	if err := inst.store.CreateComboRoute(context.Background(), store.ComboRoute{
+		Name:     "cheepest",
+		Strategy: "priority",
+		Enabled:  true,
+		Targets: []store.ComboTarget{
+			{Model: "gpt-6-luna", Provider: "codex"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateComboRoute: %v", err)
+	}
+
+	streamChunks := [][]byte{
+		[]byte("data: {\"id\":\"s1\",\"model\":\"gpt-6-luna\",\"choices\":[{\"delta\":{\"content\":\"Stream \"}}]}\n\n"),
+		[]byte("data: {\"id\":\"s2\",\"model\":\"gpt-6-luna\",\"choices\":[{\"delta\":{\"content\":\"Combo OK\"}}]}\n\n"),
+		[]byte("data: [DONE]\n\n"),
+	}
+	streamIdx := 0
+	inst.SetHostCaller(func(method string, payload []byte) ([]byte, error) {
+		switch method {
+		case "host.model.execute":
+			return json.Marshal(HostModelExecutionResponse{
+				StatusCode: http.StatusOK,
+				Headers:    http.Header{"Content-Type": []string{"application/json"}},
+				Body:       []byte(`{"id":"resp_combo","model":"gpt-6-luna","choices":[{"message":{"role":"assistant","content":"Combo NonStream OK"}}]}`),
+			})
+		case "host.model.execute_stream":
+			streamIdx = 0
+			return json.Marshal(HostModelStreamResponse{
+				StatusCode: http.StatusOK,
+				Headers:    http.Header{"Content-Type": []string{"text/event-stream"}},
+				StreamID:   "up-stream-1",
+			})
+		case "host.model.stream_read":
+			if streamIdx < len(streamChunks) {
+				ch := streamChunks[streamIdx]
+				streamIdx++
+				return json.Marshal(HostModelStreamReadResponse{Payload: ch})
+			}
+			return json.Marshal(HostModelStreamReadResponse{Done: true})
+		case "host.stream.emit", "host.stream.close", "host.model.stream_close":
+			return []byte(`{"ok":true}`), nil
+		default:
+			return []byte(`{}`), nil
+		}
+	})
+
+	fetchDetail := func(id string) map[string]any {
+		req, _ := json.Marshal(ManagementRequest{
+			Method: http.MethodGet,
+			Path:   APIBasePath + "/request",
+			Query:  url.Values{"id": {id}},
+		})
+		raw, err := inst.HandleCall("management.handle", req)
+		if err != nil {
+			t.Fatalf("management.handle err: %v", err)
+		}
+		var env Envelope
+		var resp ManagementResponse
+		if json.Unmarshal(raw, &env) != nil || json.Unmarshal(env.Result, &resp) != nil {
+			t.Fatalf("unmarshal detail envelope failed: %s", string(raw))
+		}
+		var body map[string]any
+		if err := json.Unmarshal(resp.Body, &body); err != nil {
+			t.Fatalf("unmarshal detail body failed: %v (%s)", err, string(resp.Body))
+		}
+		return body
+	}
+
+	// Case 1: Snake_case response.intercept_after JSON
+	traceSnake := "trace-snake-1"
+	reqSnake := "req-snake-1"
+	reqBefore1, _ := json.Marshal(RequestInterceptRequest{
+		RequestID:    reqSnake,
+		TraceID:      traceSnake,
+		SourceFormat: "openai",
+		Model:        "gpt-6-luna",
+		Body:         []byte(`{"model":"gpt-6-luna","messages":[{"role":"user","content":"snake"}]}`),
+	})
+	_, _ = inst.HandleCall("request.intercept_before", reqBefore1)
+
+	snakeBodyB64 := base64.StdEncoding.EncodeToString([]byte(`{"id":"resp_snake","model":"gpt-6-luna","choices":[{"message":{"role":"assistant","content":"snake ok"}}]}`))
+	snakeRespJSON := []byte(`{"kind":"execution","request_id":"` + reqSnake + `","source_format":"openai","status_code":200,"response_headers":{"X-Snake":["1"]},"body":"` + snakeBodyB64 + `"}`)
+	_, _ = inst.HandleCall("response.intercept_after", snakeRespJSON)
+
+	usage1, _ := json.Marshal(UsageRecord{
+		RequestID:   "usage-snake-1",
+		TraceID:     traceSnake,
+		Provider:    "codex",
+		Model:       "gpt-6-luna",
+		RequestedAt: time.Now().UTC(),
+		Detail:      UsageDetail{InputTokens: 10, OutputTokens: 3, TotalTokens: 13},
+	})
+	_, _ = inst.HandleCall("usage.handle", usage1)
+	comp1, _ := json.Marshal(RequestCompletion{RequestID: reqSnake, TraceID: traceSnake, StatusCode: 200})
+	_, _ = inst.HandleCall("request.complete", comp1)
+
+	d1 := fetchDetail("1")
+	if !strings.Contains(d1["response_body"].(string), "snake ok") || d1["response_text"] != "snake ok" {
+		t.Fatalf("case 1 snake_case capture failed: body=%v text=%v", d1["response_body"], d1["response_text"])
+	}
+
+	// Case 2: Non-streaming combo executor.execute with NO response.intercept_after and NO trace/request id in ExecutorRequest
+	comboReqBody := []byte(`{"model":"cheepest","messages":[{"role":"user","content":"solve math"}]}`)
+	traceCombo := "trace-combo-nonstream"
+	reqCombo := "req-combo-nonstream"
+	reqBefore2, _ := json.Marshal(RequestInterceptRequest{
+		RequestID:    reqCombo,
+		TraceID:      traceCombo,
+		SourceFormat: "openai",
+		Model:        "cheepest",
+		Body:         comboReqBody,
+	})
+	_, _ = inst.HandleCall("request.intercept_before", reqBefore2)
+
+	execPayload, _ := json.Marshal(ExecutorRequest{
+		Model:           "cheepest",
+		Format:          "openai",
+		SourceFormat:    "openai",
+		Stream:          false,
+		OriginalRequest: comboReqBody,
+	})
+	execRaw, err := inst.HandleCall("executor.execute", execPayload)
+	if err != nil {
+		t.Fatalf("executor.execute err: %v", err)
+	}
+	var execEnv Envelope
+	if json.Unmarshal(execRaw, &execEnv) != nil || !execEnv.OK {
+		t.Fatalf("executor.execute failed: %s", string(execRaw))
+	}
+
+	usage2, _ := json.Marshal(UsageRecord{
+		RequestID:   "usage-combo-2",
+		TraceID:     traceCombo,
+		Provider:    "cpa-coding",
+		Model:       "cheepest",
+		RequestedAt: time.Now().UTC(),
+		Detail:      UsageDetail{InputTokens: 20, OutputTokens: 5, TotalTokens: 25},
+	})
+	_, _ = inst.HandleCall("usage.handle", usage2)
+	comp2, _ := json.Marshal(RequestCompletion{RequestID: reqCombo, TraceID: traceCombo, StatusCode: 200})
+	_, _ = inst.HandleCall("request.complete", comp2)
+
+	d2 := fetchDetail("2")
+	if !strings.Contains(d2["request_body"].(string), "solve math") {
+		t.Fatalf("case 2 missing request_body: %v", d2["request_body"])
+	}
+	if !strings.Contains(d2["response_body"].(string), "Combo NonStream OK") || d2["response_text"] != "Combo NonStream OK" {
+		t.Fatalf("case 2 combo non-stream capture failed: body=%v text=%v", d2["response_body"], d2["response_text"])
+	}
+
+	// Case 3: Streaming combo executor.execute_stream with NO response.intercept_stream_chunk
+	comboStreamBody := []byte(`{"model":"cheepest","stream":true,"messages":[{"role":"user","content":"stream math"}]}`)
+	traceComboStream := "trace-combo-stream"
+	reqComboStream := "req-combo-stream"
+	reqBefore3, _ := json.Marshal(RequestInterceptRequest{
+		RequestID:    reqComboStream,
+		TraceID:      traceComboStream,
+		SourceFormat: "openai",
+		Model:        "cheepest",
+		Stream:       true,
+		Body:         comboStreamBody,
+	})
+	_, _ = inst.HandleCall("request.intercept_before", reqBefore3)
+
+	execStreamPayload, _ := json.Marshal(ExecutorRequest{
+		Model:           "cheepest",
+		Format:          "openai",
+		SourceFormat:    "openai",
+		Stream:          true,
+		StreamID:        "down-stream-1",
+		OriginalRequest: comboStreamBody,
+	})
+	execStreamRaw, err := inst.HandleCall("executor.execute_stream", execStreamPayload)
+	if err != nil {
+		t.Fatalf("executor.execute_stream err: %v", err)
+	}
+	var execStreamEnv Envelope
+	if json.Unmarshal(execStreamRaw, &execStreamEnv) != nil || !execStreamEnv.OK {
+		t.Fatalf("executor.execute_stream failed: %s", string(execStreamRaw))
+	}
+
+	// Deliver usage.handle, then wait briefly for background stream pump + flush, then request.complete
+	usage3, _ := json.Marshal(UsageRecord{
+		RequestID:   "usage-combo-3",
+		TraceID:     traceComboStream,
+		Provider:    "cpa-coding",
+		Model:       "cheepest",
+		Stream:      true,
+		RequestedAt: time.Now().UTC(),
+		Detail:      UsageDetail{InputTokens: 20, OutputTokens: 5, TotalTokens: 25},
+	})
+	_, _ = inst.HandleCall("usage.handle", usage3)
+	time.Sleep(80 * time.Millisecond)
+
+	comp3, _ := json.Marshal(RequestCompletion{RequestID: reqComboStream, TraceID: traceComboStream, StatusCode: 200})
+	_, _ = inst.HandleCall("request.complete", comp3)
+
+	d3 := fetchDetail("3")
+	if !strings.Contains(d3["response_body"].(string), "Combo OK") {
+		t.Fatalf("case 3 combo stream response_body missing: %v", d3["response_body"])
+	}
+	if d3["response_text"] != "Stream Combo OK" {
+		t.Fatalf("case 3 combo stream response_text unexpected: %v", d3["response_text"])
 	}
 }

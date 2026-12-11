@@ -437,6 +437,26 @@ func (p *Instance) handleExecutorExecute(payload []byte) ([]byte, error) {
 		if execResp.StatusCode >= 200 && execResp.StatusCode < 300 {
 			recordAttempt(execResp.StatusCode, "")
 			tracker.RecordSuccess(route.Name, healthKey)
+			p.mu.RLock()
+			cache := p.cache
+			cfg := p.cfg
+			p.mu.RUnlock()
+			if cache != nil {
+				logID, captured, wireParsed := cache.RecordResponse(ResponseInterceptRequest{
+					Kind:            "execution",
+					RequestID:       req.RequestID,
+					TraceID:         req.TraceID,
+					SourceFormat:    req.SourceFormat,
+					Model:           req.Model,
+					RequestHeaders:  req.Headers,
+					ResponseHeaders: execResp.Headers,
+					OriginalRequest: reqBody,
+					Body:            execResp.Body,
+					StatusCode:      execResp.StatusCode,
+					Metadata:        req.Metadata,
+				})
+				flushCapturedPayloads(st, cfg, logID, captured, wireParsed)
+			}
 			return okEnvelope(ExecutorResponse{
 				Payload: execResp.Body,
 				Headers: execResp.Headers,
@@ -484,6 +504,8 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 
 	p.mu.RLock()
 	flow := p.flow
+	cache := p.cache
+	cfg := p.cfg
 	p.mu.RUnlock()
 
 	flowKey := correlationKey("", "", req.Metadata)
@@ -586,7 +608,25 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 			if flow != nil {
 				defer flow.End(flowKey)
 			}
-			finished, err := pumpHostStream(caller, openResp.StreamID, req.StreamID, firstChunk)
+			var bufferedChunks [][]byte
+			bufferedBytes := 0
+			maxCaptureBytes := 0
+			if cache != nil {
+				maxCaptureBytes = cache.maxBytes
+			}
+			onChunk := func(b []byte) {
+				if cache == nil || maxCaptureBytes <= 0 || bufferedBytes >= maxCaptureBytes {
+					return
+				}
+				rem := maxCaptureBytes - bufferedBytes
+				cp := b
+				if len(cp) > rem {
+					cp = cp[:rem]
+				}
+				bufferedChunks = append(bufferedChunks, append([]byte(nil), cp...))
+				bufferedBytes += len(cp)
+			}
+			finished, err := pumpHostStream(caller, openResp.StreamID, req.StreamID, firstChunk, onChunk)
 			if !finished {
 				return
 			}
@@ -598,6 +638,12 @@ func (p *Instance) handleExecutorExecuteStream(payload []byte) ([]byte, error) {
 				closePayload.ErrorDetail = detail
 			} else {
 				tracker.RecordSuccess(route.Name, healthKey)
+				if cache != nil && len(bufferedChunks) > 0 {
+					logID, captured, wireParsed := cache.RecordFallbackStream(
+						req.TraceID, req.RequestID, req.Metadata, req.SourceFormat, reqBody, openResp.Headers, bufferedChunks,
+					)
+					flushCapturedPayloads(st, cfg, logID, captured, wireParsed)
+				}
 			}
 			closeReq, _ := json.Marshal(closePayload)
 			_, _ = caller("host.stream.close", closeReq)
@@ -705,9 +751,12 @@ func readFirstHostStreamChunk(caller HostCaller, streamID string) (HostModelStre
 }
 
 // pumpHostStream returns false when the downstream no longer accepts data.
-func pumpHostStream(caller HostCaller, upstreamID, downstreamID string, chunk HostModelStreamReadResponse) (bool, error) {
+func pumpHostStream(caller HostCaller, upstreamID, downstreamID string, chunk HostModelStreamReadResponse, onChunk func([]byte)) (bool, error) {
 	for {
 		if len(chunk.Payload) > 0 {
+			if onChunk != nil {
+				onChunk(chunk.Payload)
+			}
 			req, _ := json.Marshal(HostStreamEmitRequest{StreamID: downstreamID, Payload: chunk.Payload})
 			if _, err := caller("host.stream.emit", req); err != nil {
 				return false, err

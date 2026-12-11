@@ -175,6 +175,80 @@ type ResponseInterceptRequest struct {
 	Metadata        map[string]any `json:"Metadata"`
 }
 
+// UnmarshalJSON decodes both PascalCase and snake_case RPC payloads.
+func (r *ResponseInterceptRequest) UnmarshalJSON(data []byte) error {
+	type alias ResponseInterceptRequest
+	var primary alias
+	if err := json.Unmarshal(data, &primary); err != nil {
+		return err
+	}
+	var snake struct {
+		Kind            string         `json:"kind"`
+		RequestID       string         `json:"request_id"`
+		TraceID         string         `json:"trace_id"`
+		SourceFormat    string         `json:"source_format"`
+		Model           string         `json:"model"`
+		RequestedModel  string         `json:"requested_model"`
+		Stream          bool           `json:"stream"`
+		RequestHeaders  http.Header    `json:"request_headers"`
+		ResponseHeaders http.Header    `json:"response_headers"`
+		OriginalRequest []byte         `json:"original_request"`
+		RequestBody     []byte         `json:"request_body"`
+		Body            []byte         `json:"body"`
+		Payload         []byte         `json:"payload"`
+		StatusCode      int            `json:"status_code"`
+		Metadata        map[string]any `json:"metadata"`
+	}
+	_ = json.Unmarshal(data, &snake)
+	if primary.Kind == "" {
+		primary.Kind = snake.Kind
+	}
+	if primary.RequestID == "" {
+		primary.RequestID = snake.RequestID
+	}
+	if primary.TraceID == "" {
+		primary.TraceID = snake.TraceID
+	}
+	if primary.SourceFormat == "" {
+		primary.SourceFormat = snake.SourceFormat
+	}
+	if primary.Model == "" {
+		primary.Model = snake.Model
+	}
+	if primary.RequestedModel == "" {
+		primary.RequestedModel = snake.RequestedModel
+	}
+	if !primary.Stream {
+		primary.Stream = snake.Stream
+	}
+	if len(primary.RequestHeaders) == 0 {
+		primary.RequestHeaders = snake.RequestHeaders
+	}
+	if len(primary.ResponseHeaders) == 0 {
+		primary.ResponseHeaders = snake.ResponseHeaders
+	}
+	if len(primary.OriginalRequest) == 0 {
+		primary.OriginalRequest = snake.OriginalRequest
+	}
+	if len(primary.RequestBody) == 0 {
+		primary.RequestBody = snake.RequestBody
+	}
+	if len(primary.Body) == 0 {
+		primary.Body = snake.Body
+	}
+	if len(primary.Payload) == 0 {
+		primary.Payload = snake.Payload
+	}
+	if primary.StatusCode == 0 {
+		primary.StatusCode = snake.StatusCode
+	}
+	if len(primary.Metadata) == 0 {
+		primary.Metadata = snake.Metadata
+	}
+	*r = ResponseInterceptRequest(primary)
+	return nil
+}
+
 // StreamChunkInterceptRequest mirrors CLIProxyAPI pluginapi.StreamChunkInterceptRequest.
 type StreamChunkInterceptRequest struct {
 	RequestID       string         `json:"RequestID"`
@@ -190,12 +264,100 @@ type StreamChunkInterceptRequest struct {
 	Metadata        map[string]any `json:"Metadata"`
 }
 
+// UnmarshalJSON decodes both PascalCase and snake_case RPC payloads.
+func (r *StreamChunkInterceptRequest) UnmarshalJSON(data []byte) error {
+	type alias StreamChunkInterceptRequest
+	var primary alias
+	if err := json.Unmarshal(data, &primary); err != nil {
+		return err
+	}
+	var snake struct {
+		RequestID       string         `json:"request_id"`
+		TraceID         string         `json:"trace_id"`
+		SourceFormat    string         `json:"source_format"`
+		Model           string         `json:"model"`
+		RequestedModel  string         `json:"requested_model"`
+		RequestHeaders  http.Header    `json:"request_headers"`
+		ResponseHeaders http.Header    `json:"response_headers"`
+		OriginalRequest []byte         `json:"original_request"`
+		Body            []byte         `json:"body"`
+		ChunkIndex      *int           `json:"chunk_index"`
+		Metadata        map[string]any `json:"metadata"`
+	}
+	_ = json.Unmarshal(data, &snake)
+	if primary.RequestID == "" {
+		primary.RequestID = snake.RequestID
+	}
+	if primary.TraceID == "" {
+		primary.TraceID = snake.TraceID
+	}
+	if primary.SourceFormat == "" {
+		primary.SourceFormat = snake.SourceFormat
+	}
+	if primary.Model == "" {
+		primary.Model = snake.Model
+	}
+	if primary.RequestedModel == "" {
+		primary.RequestedModel = snake.RequestedModel
+	}
+	if len(primary.RequestHeaders) == 0 {
+		primary.RequestHeaders = snake.RequestHeaders
+	}
+	if len(primary.ResponseHeaders) == 0 {
+		primary.ResponseHeaders = snake.ResponseHeaders
+	}
+	if len(primary.OriginalRequest) == 0 {
+		primary.OriginalRequest = snake.OriginalRequest
+	}
+	if len(primary.Body) == 0 {
+		primary.Body = snake.Body
+	}
+	if primary.ChunkIndex == 0 && snake.ChunkIndex != nil {
+		primary.ChunkIndex = *snake.ChunkIndex
+	}
+	if len(primary.Metadata) == 0 {
+		primary.Metadata = snake.Metadata
+	}
+	*r = StreamChunkInterceptRequest(primary)
+	return nil
+}
+
 // RequestCompletion mirrors CLIProxyAPI pluginapi.RequestCompletion delivered via request.complete.
 type RequestCompletion struct {
 	RequestID  string         `json:"RequestID"`
 	TraceID    string         `json:"TraceID"`
 	StatusCode int            `json:"StatusCode"`
 	Metadata   map[string]any `json:"Metadata"`
+}
+
+// UnmarshalJSON decodes both PascalCase and snake_case RPC payloads.
+func (r *RequestCompletion) UnmarshalJSON(data []byte) error {
+	type alias RequestCompletion
+	var primary alias
+	if err := json.Unmarshal(data, &primary); err != nil {
+		return err
+	}
+	var snake struct {
+		RequestID  string         `json:"request_id"`
+		TraceID    string         `json:"trace_id"`
+		StatusCode int            `json:"status_code"`
+		Metadata   map[string]any `json:"metadata"`
+	}
+	_ = json.Unmarshal(data, &snake)
+	if primary.RequestID == "" {
+		primary.RequestID = snake.RequestID
+	}
+	if primary.TraceID == "" {
+		primary.TraceID = snake.TraceID
+	}
+	if primary.StatusCode == 0 {
+		primary.StatusCode = snake.StatusCode
+	}
+	if len(primary.Metadata) == 0 {
+		primary.Metadata = snake.Metadata
+	}
+	*r = RequestCompletion(primary)
+	return nil
 }
 
 // UsageRecord mirrors CLIProxyAPI pluginapi.UsageRecord.
@@ -315,6 +477,8 @@ type ModelRouteResponse struct {
 
 // ExecutorRequest mirrors CLIProxyAPI rpcExecutorRequest.
 type ExecutorRequest struct {
+	RequestID       string         `json:"RequestID"`
+	TraceID         string         `json:"TraceID"`
 	AuthID          string         `json:"AuthID"`
 	AuthProvider    string         `json:"AuthProvider"`
 	Model           string         `json:"Model"`
@@ -329,6 +493,76 @@ type ExecutorRequest struct {
 	Metadata        map[string]any `json:"Metadata"`
 	StreamID        string         `json:"stream_id,omitempty"`
 	HostCallbackID  string         `json:"host_callback_id,omitempty"`
+}
+
+// UnmarshalJSON decodes both PascalCase and snake_case RPC payloads.
+func (r *ExecutorRequest) UnmarshalJSON(data []byte) error {
+	type alias ExecutorRequest
+	var primary alias
+	if err := json.Unmarshal(data, &primary); err != nil {
+		return err
+	}
+	var snake struct {
+		RequestID       string         `json:"request_id"`
+		TraceID         string         `json:"trace_id"`
+		AuthID          string         `json:"auth_id"`
+		AuthProvider    string         `json:"auth_provider"`
+		Model           string         `json:"model"`
+		Format          string         `json:"format"`
+		Stream          bool           `json:"stream"`
+		Alt             string         `json:"alt"`
+		Headers         http.Header    `json:"headers"`
+		Query           url.Values     `json:"query"`
+		OriginalRequest []byte         `json:"original_request"`
+		SourceFormat    string         `json:"source_format"`
+		Payload         []byte         `json:"payload"`
+		Metadata        map[string]any `json:"metadata"`
+	}
+	_ = json.Unmarshal(data, &snake)
+	if primary.RequestID == "" {
+		primary.RequestID = snake.RequestID
+	}
+	if primary.TraceID == "" {
+		primary.TraceID = snake.TraceID
+	}
+	if primary.AuthID == "" {
+		primary.AuthID = snake.AuthID
+	}
+	if primary.AuthProvider == "" {
+		primary.AuthProvider = snake.AuthProvider
+	}
+	if primary.Model == "" {
+		primary.Model = snake.Model
+	}
+	if primary.Format == "" {
+		primary.Format = snake.Format
+	}
+	if !primary.Stream {
+		primary.Stream = snake.Stream
+	}
+	if primary.Alt == "" {
+		primary.Alt = snake.Alt
+	}
+	if len(primary.Headers) == 0 {
+		primary.Headers = snake.Headers
+	}
+	if len(primary.Query) == 0 {
+		primary.Query = snake.Query
+	}
+	if len(primary.OriginalRequest) == 0 {
+		primary.OriginalRequest = snake.OriginalRequest
+	}
+	if primary.SourceFormat == "" {
+		primary.SourceFormat = snake.SourceFormat
+	}
+	if len(primary.Payload) == 0 {
+		primary.Payload = snake.Payload
+	}
+	if len(primary.Metadata) == 0 {
+		primary.Metadata = snake.Metadata
+	}
+	*r = ExecutorRequest(primary)
+	return nil
 }
 
 // ExecutorResponse mirrors CLIProxyAPI pluginapi.ExecutorResponse.
