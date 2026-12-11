@@ -685,11 +685,15 @@ func (p *Instance) handleUsage(payload []byte) ([]byte, error) {
 	if err != nil {
 		log.Printf("[cpa-coding] insert request log failed: %v", err)
 	} else {
+		if cache != nil && len(corrKeys) > 0 {
+			lateCaptured, lateParsed := cache.AttachLogIDAny(corrKeys, insertedID)
+			if lateCaptured != nil && lateCaptured.ResponseBuf.Len() > len(respBody) {
+				flushCapturedPayloads(st, cfg, insertedID, lateCaptured, lateParsed)
+				respBody = lateCaptured.ResponseBuf.String()
+			}
+		}
 		if !rec.Failed && respBody == "" {
 			log.Printf("[cpa-coding] usage empty 2xx id=%d model=%q trace=%q req=%q captured=%v reqBodyLen=%d cacheLen=%d cache=%s", insertedID, model, rec.TraceID, rec.RequestID, captured != nil, len(reqBody), cache.Len(), cache.DebugSummary())
-		}
-		if cache != nil && len(corrKeys) > 0 {
-			cache.AttachLogIDAny(corrKeys, insertedID)
 		}
 	}
 

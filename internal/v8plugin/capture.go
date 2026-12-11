@@ -809,14 +809,15 @@ func (c *PayloadCache) AttachLogID(key string, logID int64) {
 	if key == "" || logID <= 0 {
 		return
 	}
-	c.AttachLogIDAny([]string{key}, logID)
+	_, _ = c.AttachLogIDAny([]string{key}, logID)
 }
 
-// AttachLogIDAny links an inserted DB row ID to the in-flight cache entry matching any key.
-// If request.complete has already fired, it cleans up all aliases immediately.
-func (c *PayloadCache) AttachLogIDAny(keys []string, logID int64) {
+// AttachLogIDAny links an inserted DB row ID to the in-flight cache entry matching any key,
+// returns a snapshot if ResponseBuf is already populated (e.g. written during st.InsertRequest),
+// and cleans up all aliases if request.complete has already fired.
+func (c *PayloadCache) AttachLogIDAny(keys []string, logID int64) (*CapturedPayload, parser.ParsedResponse) {
 	if len(keys) == 0 || logID <= 0 {
-		return
+		return nil, parser.ParsedResponse{}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -826,11 +827,18 @@ func (c *PayloadCache) AttachLogIDAny(keys []string, logID int64) {
 			continue
 		}
 		p.LogID = logID
+		var cp *CapturedPayload
+		var parsed parser.ParsedResponse
+		if p.ResponseBuf.Len() > 0 {
+			parsed = finalizeCapturedLocked(p, c.maxBytes)
+			cp = cloneCapturedSnapshot(p, logID)
+		}
 		if p.Completed && p.ResponseBuf.Len() > 0 {
 			c.deletePayloadLocked(p)
 		}
-		return
+		return cp, parsed
 	}
+	return nil, parser.ParsedResponse{}
 }
 
 // Complete marks a request as finished (called from request.complete), deletes the cache entry

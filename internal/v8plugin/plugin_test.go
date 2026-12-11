@@ -1073,3 +1073,89 @@ func TestSplitEntriesMergeOnExecutorAndUsage(t *testing.T) {
 		t.Fatalf("expected merged split response, got body=%v text=%v", detail["response_body"], detail["response_text"])
 	}
 }
+
+func TestAttachLogIDFlushesResponseWrittenDuringInsert(t *testing.T) {
+	inst := &Instance{
+		cfg:         DefaultConfig(),
+		cache:       NewPayloadCache(2048),
+		flow:        NewFlowTracker(),
+		comboHealth: NewComboHealthTracker(),
+	}
+	cfg := DefaultConfig()
+	cfg.DBPath = filepath.Join(t.TempDir(), "attach_flush.db")
+	cfg.PricingURL = "http://127.0.0.1:1/unreachable"
+	if err := inst.apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer inst.handleShutdown()
+
+	traceID := "trace-insert-race"
+	reqID := "req-insert-race"
+	reqBody := []byte(`{"model":"cheepest","messages":[{"role":"user","content":"attach race"}]}`)
+
+	// 1. request.intercept_before
+	reqBefore, _ := json.Marshal(RequestInterceptRequest{
+		RequestID:    reqID,
+		TraceID:      traceID,
+		SourceFormat: "openai",
+		Model:        "cheepest",
+		Body:         reqBody,
+	})
+	_, _ = inst.HandleCall("request.intercept_before", reqBefore)
+
+	// 2. SnapshotForUsage runs while ResponseBuf is still empty, followed by InsertRequest
+	corrKeys := correlationKeys(traceID, "usage-uuid-race", nil)
+	snap, _ := inst.cache.SnapshotForUsage(corrKeys, "gpt-6-luna")
+	if snap == nil || snap.ResponseBuf.Len() != 0 {
+		t.Fatalf("expected initial snapshot with empty ResponseBuf")
+	}
+	insertedID, err := inst.store.InsertRequest(context.Background(), &store.RequestLog{
+		CreatedAt:    time.Now().UTC().Format(time.RFC3339Nano),
+		Method:       http.MethodPost,
+		Path:         "/v1/chat/completions",
+		Protocol:     "openai-chat",
+		Provider:     "codex",
+		Model:        "gpt-6-luna",
+		StatusCode:   http.StatusOK,
+		RequestBody:  string(reqBody),
+		ResponseBody: "",
+	})
+	if err != nil {
+		t.Fatalf("InsertRequest: %v", err)
+	}
+
+	// 3. Before AttachLogIDAny runs, RecordResponse + Complete arrive (with LogID still 0)
+	_, _, _ = inst.cache.RecordResponse(ResponseInterceptRequest{
+		Kind:            "execution",
+		RequestID:       reqID,
+		TraceID:         traceID,
+		SourceFormat:    "openai",
+		Model:           "cheepest",
+		OriginalRequest: reqBody,
+		Body:            []byte(`{"id":"resp_attach","model":"gpt-6-luna","choices":[{"message":{"role":"assistant","content":"Attach Flush OK"}}]}`),
+		StatusCode:      http.StatusOK,
+	})
+	_, _, _ = inst.cache.Complete(traceID, reqID, nil)
+
+	// 4. AttachLogIDAny runs, returns the late payload for flushing, and deletes the completed cache entry
+	lateCaptured, lateParsed := inst.cache.AttachLogIDAny(corrKeys, insertedID)
+	if lateCaptured == nil || lateCaptured.ResponseBuf.Len() == 0 {
+		t.Fatalf("expected AttachLogIDAny to return lateCaptured response")
+	}
+	flushCapturedPayloads(inst.store, inst.cfg, insertedID, lateCaptured, lateParsed)
+
+	inst.cache.mu.Lock()
+	remaining := len(inst.cache.entries)
+	inst.cache.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected completed cache entry to be deleted, got %d keys", remaining)
+	}
+
+	row, err := inst.store.GetRequestByID(context.Background(), insertedID)
+	if err != nil || row == nil {
+		t.Fatalf("GetRequestByID: %v", err)
+	}
+	if !strings.Contains(row.ResponseBody, "Attach Flush OK") || row.ResponseText != "Attach Flush OK" {
+		t.Fatalf("expected DB row to contain flushed response, got body=%q text=%q", row.ResponseBody, row.ResponseText)
+	}
+}
