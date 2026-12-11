@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Search, RefreshCw, ChevronLeft, ChevronRight } from 'lucide-react';
 import { deleteRequest, getRequestDetail, getRequests } from '../api';
 import type { RequestLogDetail, RequestLogListItem, TimeRange } from '../types';
@@ -39,7 +39,7 @@ export function RequestsView({
   const [status, setStatus] = useState('');
   const [range, setRange] = useState<TimeRange>('24h');
   const [offset, setOffset] = useState(0);
-  const [liveTail, setLiveTail] = useState(true);
+  const [liveTail, setLiveTail] = useState(false);
 
   const [items, setItems] = useState<RequestLogListItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -47,16 +47,21 @@ export function RequestsView({
 
   const [selectedDetail, setSelectedDetail] = useState<RequestLogDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const lastPollTickRef = useRef(pollTick);
+  const prevInitialModelRef = useRef(initialModelFilter);
+  const prevInitialProviderRef = useRef(initialProviderFilter);
 
   useEffect(() => {
-    if (initialModelFilter !== undefined) {
+    if (prevInitialModelRef.current !== initialModelFilter) {
+      prevInitialModelRef.current = initialModelFilter;
       setModel(initialModelFilter);
       setOffset(0);
     }
   }, [initialModelFilter]);
 
   useEffect(() => {
-    if (initialProviderFilter !== undefined) {
+    if (prevInitialProviderRef.current !== initialProviderFilter) {
+      prevInitialProviderRef.current = initialProviderFilter;
       setProvider(initialProviderFilter);
       setOffset(0);
     }
@@ -87,10 +92,12 @@ export function RequestsView({
   }, [load]);
 
   useEffect(() => {
-    if (liveTail && pollTick > 0 && offset === 0) {
+    if (pollTick === lastPollTickRef.current) return;
+    lastPollTickRef.current = pollTick;
+    if (liveTail && offset === 0 && !selectedDetail && !detailLoading) {
       void load();
     }
-  }, [pollTick, liveTail, offset, load]);
+  }, [pollTick, liveTail, offset, selectedDetail, detailLoading, load]);
 
   const openDetail = async (id: number) => {
     setDetailLoading(true);

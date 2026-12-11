@@ -160,6 +160,7 @@ type RequestInterceptRequest struct {
 type ResponseInterceptRequest struct {
 	Kind            string         `json:"Kind"`
 	RequestID       string         `json:"RequestID"`
+	TraceID         string         `json:"TraceID"`
 	SourceFormat    string         `json:"SourceFormat"`
 	Model           string         `json:"Model"`
 	RequestedModel  string         `json:"RequestedModel"`
@@ -169,6 +170,7 @@ type ResponseInterceptRequest struct {
 	OriginalRequest []byte         `json:"OriginalRequest"`
 	RequestBody     []byte         `json:"RequestBody"`
 	Body            []byte         `json:"Body"`
+	Payload         []byte         `json:"Payload"`
 	StatusCode      int            `json:"StatusCode"`
 	Metadata        map[string]any `json:"Metadata"`
 }
@@ -176,6 +178,7 @@ type ResponseInterceptRequest struct {
 // StreamChunkInterceptRequest mirrors CLIProxyAPI pluginapi.StreamChunkInterceptRequest.
 type StreamChunkInterceptRequest struct {
 	RequestID       string         `json:"RequestID"`
+	TraceID         string         `json:"TraceID"`
 	SourceFormat    string         `json:"SourceFormat"`
 	Model           string         `json:"Model"`
 	RequestedModel  string         `json:"RequestedModel"`

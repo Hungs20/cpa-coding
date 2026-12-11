@@ -437,16 +437,35 @@ func (p *Instance) handleRequestIntercept(payload []byte, isBefore bool) ([]byte
 	return okEnvelope(struct{}{})
 }
 
+func flushCapturedPayloads(st *store.Store, cfg PluginConfig, logID int64, captured *CapturedPayload, wireParsed parser.ParsedResponse) {
+	if logID <= 0 || st == nil || captured == nil {
+		return
+	}
+	reqHeaders := serializeHeaders(captured.RequestHeaders, cfg.RedactHeaders)
+	reqBody := string(captured.RequestBody)
+	respHeaders := serializeHeaders(captured.ResponseHeaders, cfg.RedactHeaders)
+	respBody := captured.ResponseBuf.String()
+	if captured.RespTruncated {
+		respBody += "\n... [truncated]"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = st.UpdateRequestPayloads(ctx, logID, reqHeaders, reqBody, respHeaders, respBody, wireParsed.ResponseText)
+	cancel()
+}
+
 func (p *Instance) handleResponseIntercept(payload []byte) ([]byte, error) {
 	var resp ResponseInterceptRequest
 	if err := json.Unmarshal(payload, &resp); err != nil {
 		return okEnvelope(struct{}{})
 	}
 	p.mu.RLock()
+	st := p.store
 	cache := p.cache
+	cfg := p.cfg
 	p.mu.RUnlock()
 	if cache != nil {
-		cache.RecordResponse(resp)
+		logID, captured, wireParsed := cache.RecordResponse(resp)
+		flushCapturedPayloads(st, cfg, logID, captured, wireParsed)
 	}
 	return okEnvelope(struct{}{})
 }
@@ -487,18 +506,7 @@ func (p *Instance) handleRequestComplete(payload []byte) ([]byte, error) {
 		return okEnvelope(struct{}{})
 	}
 	logID, captured, wireParsed := cache.Complete(comp.TraceID, comp.RequestID, comp.Metadata)
-	if logID > 0 && st != nil && captured != nil {
-		reqHeaders := serializeHeaders(captured.RequestHeaders, cfg.RedactHeaders)
-		reqBody := string(captured.RequestBody)
-		respHeaders := serializeHeaders(captured.ResponseHeaders, cfg.RedactHeaders)
-		respBody := captured.ResponseBuf.String()
-		if captured.RespTruncated {
-			respBody += "\n... [truncated]"
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = st.UpdateRequestPayloads(ctx, logID, reqHeaders, reqBody, respHeaders, respBody, wireParsed.ResponseText)
-		cancel()
-	}
+	flushCapturedPayloads(st, cfg, logID, captured, wireParsed)
 	return okEnvelope(struct{}{})
 }
 
@@ -521,17 +529,13 @@ func (p *Instance) handleUsage(payload []byte) ([]byte, error) {
 
 	var captured *CapturedPayload
 	var wireParsed parser.ParsedResponse
-	corrKey := correlationKey(rec.TraceID, rec.RequestID, nil)
-	if cache != nil && corrKey != "" {
-		captured, wireParsed = cache.Snapshot(corrKey)
-		if captured == nil && rec.TraceID != "" && rec.RequestID != "" {
-			altKey := "r:" + strings.TrimSpace(rec.RequestID)
-			if altCaptured, altParsed := cache.Snapshot(altKey); altCaptured != nil {
-				corrKey = altKey
-				captured = altCaptured
-				wireParsed = altParsed
-			}
-		}
+	corrKeys := correlationKeys(rec.TraceID, rec.RequestID, nil)
+	corrKey := ""
+	if len(corrKeys) > 0 {
+		corrKey = corrKeys[0]
+	}
+	if cache != nil && len(corrKeys) > 0 {
+		captured, wireParsed = cache.SnapshotAny(corrKeys)
 	}
 
 	model := strings.TrimSpace(rec.ResponseModel)
@@ -678,8 +682,8 @@ func (p *Instance) handleUsage(payload []byte) ([]byte, error) {
 	})
 	if err != nil {
 		log.Printf("[cpa-coding] insert request log failed: %v", err)
-	} else if cache != nil && corrKey != "" {
-		cache.AttachLogID(corrKey, insertedID)
+	} else if cache != nil && len(corrKeys) > 0 {
+		cache.AttachLogIDAny(corrKeys, insertedID)
 	}
 
 	if flow != nil {

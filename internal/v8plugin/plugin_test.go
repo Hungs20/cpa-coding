@@ -235,3 +235,172 @@ func TestFailedReconfigurationKeepsOpenStore(t *testing.T) {
 		t.Fatalf("old database is no longer usable: %s", raw)
 	}
 }
+
+func TestNonStreamingResponseCorrelationAndLateFlush(t *testing.T) {
+	inst := &Instance{
+		cfg:   DefaultConfig(),
+		cache: NewPayloadCache(2048),
+	}
+	cfg := DefaultConfig()
+	cfg.DBPath = filepath.Join(t.TempDir(), "nonstream.db")
+	cfg.PricingURL = "http://127.0.0.1:1/unreachable"
+	if err := inst.apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer inst.handleShutdown()
+
+	fetchDetail := func(id string) map[string]any {
+		req, _ := json.Marshal(ManagementRequest{
+			Method: http.MethodGet,
+			Path:   APIBasePath + "/request",
+			Query:  url.Values{"id": {id}},
+		})
+		raw, err := inst.HandleCall("management.handle", req)
+		if err != nil {
+			t.Fatalf("management.handle err: %v", err)
+		}
+		var env Envelope
+		var resp ManagementResponse
+		if json.Unmarshal(raw, &env) != nil || json.Unmarshal(env.Result, &resp) != nil {
+			t.Fatalf("unmarshal detail envelope failed: %s", string(raw))
+		}
+		var body map[string]any
+		if err := json.Unmarshal(resp.Body, &body); err != nil {
+			t.Fatalf("unmarshal detail body failed: %v (%s)", err, string(resp.Body))
+		}
+		return body
+	}
+
+	// Case 1: response.intercept_after arrives BEFORE usage.handle with ONLY RequestID (no TraceID/Metadata)
+	trace1 := "trace-nonstream-1"
+	reqID1 := "req-nonstream-1"
+	reqBefore1, _ := json.Marshal(RequestInterceptRequest{
+		RequestID:      reqID1,
+		TraceID:        trace1,
+		SourceFormat:   "openai",
+		Model:          "gpt-6-luna",
+		RequestedModel: "gpt-6-luna",
+		Stream:         false,
+		Body:           []byte(`{"model":"gpt-6-luna","messages":[{"role":"user","content":"hello 1"}]}`),
+	})
+	_, _ = inst.HandleCall("request.intercept_before", reqBefore1)
+
+	respAfter1, _ := json.Marshal(ResponseInterceptRequest{
+		Kind:         "execution",
+		RequestID:    reqID1,
+		SourceFormat: "openai",
+		StatusCode:   200,
+		Body:         []byte(`{"id":"resp_1","model":"gpt-6-luna","choices":[{"message":{"role":"assistant","content":"world 1"}}]}`),
+	})
+	_, _ = inst.HandleCall("response.intercept_after", respAfter1)
+
+	usage1, _ := json.Marshal(UsageRecord{
+		RequestID:   "usage-uuid-1",
+		TraceID:     trace1,
+		Provider:    "codex",
+		Model:       "gpt-6-luna",
+		Stream:      false,
+		RequestedAt: time.Now().UTC(),
+		Detail:      UsageDetail{InputTokens: 10, OutputTokens: 5, TotalTokens: 15},
+	})
+	_, _ = inst.HandleCall("usage.handle", usage1)
+
+	comp1, _ := json.Marshal(RequestCompletion{RequestID: reqID1, TraceID: trace1, StatusCode: 200})
+	_, _ = inst.HandleCall("request.complete", comp1)
+
+	d1 := fetchDetail("1")
+	if !strings.Contains(d1["request_body"].(string), "hello 1") {
+		t.Fatalf("case 1 missing request_body: %v", d1["request_body"])
+	}
+	if !strings.Contains(d1["response_body"].(string), "world 1") {
+		t.Fatalf("case 1 missing response_body: %v", d1["response_body"])
+	}
+	if d1["response_text"] != "world 1" {
+		t.Fatalf("case 1 unexpected response_text: %v", d1["response_text"])
+	}
+
+	// Case 2: response.intercept_after arrives AFTER usage.handle with ONLY RequestID
+	trace2 := "trace-nonstream-2"
+	reqID2 := "req-nonstream-2"
+	reqBefore2, _ := json.Marshal(RequestInterceptRequest{
+		RequestID:    reqID2,
+		TraceID:      trace2,
+		SourceFormat: "openai",
+		Model:        "gpt-6-luna",
+		Stream:       false,
+		Body:         []byte(`{"model":"gpt-6-luna","messages":[{"role":"user","content":"hello 2"}]}`),
+	})
+	_, _ = inst.HandleCall("request.intercept_before", reqBefore2)
+
+	usage2, _ := json.Marshal(UsageRecord{
+		RequestID:   "usage-uuid-2",
+		TraceID:     trace2,
+		Provider:    "codex",
+		Model:       "gpt-6-luna",
+		Stream:      false,
+		RequestedAt: time.Now().UTC(),
+		Detail:      UsageDetail{InputTokens: 12, OutputTokens: 6, TotalTokens: 18},
+	})
+	_, _ = inst.HandleCall("usage.handle", usage2)
+
+	respAfter2, _ := json.Marshal(ResponseInterceptRequest{
+		Kind:         "execution",
+		RequestID:    reqID2,
+		SourceFormat: "openai",
+		StatusCode:   200,
+		Body:         []byte(`{"id":"resp_2","model":"gpt-6-luna","choices":[{"message":{"role":"assistant","content":"late flush ok"}}]}`),
+	})
+	_, _ = inst.HandleCall("response.intercept_after", respAfter2)
+
+	comp2, _ := json.Marshal(RequestCompletion{RequestID: reqID2, TraceID: trace2, StatusCode: 200})
+	_, _ = inst.HandleCall("request.complete", comp2)
+
+	d2 := fetchDetail("2")
+	if !strings.Contains(d2["response_body"].(string), "late flush ok") {
+		t.Fatalf("case 2 missing late-flushed response_body: %v", d2["response_body"])
+	}
+	if d2["response_text"] != "late flush ok" {
+		t.Fatalf("case 2 unexpected response_text: %v", d2["response_text"])
+	}
+
+	// Case 3: non-"execution" Kind still captures response_body when none was captured yet
+	trace3 := "trace-nonstream-3"
+	reqID3 := "req-nonstream-3"
+	reqBefore3, _ := json.Marshal(RequestInterceptRequest{
+		RequestID:    reqID3,
+		TraceID:      trace3,
+		SourceFormat: "openai",
+		Model:        "gpt-6-luna",
+		Stream:       false,
+		Body:         []byte(`{"model":"gpt-6-luna","messages":[{"role":"user","content":"hello 3"}]}`),
+	})
+	_, _ = inst.HandleCall("request.intercept_before", reqBefore3)
+
+	respAfter3, _ := json.Marshal(ResponseInterceptRequest{
+		Kind:         "client",
+		RequestID:    reqID3,
+		SourceFormat: "openai",
+		StatusCode:   200,
+		Body:         []byte(`{"id":"resp_3","model":"gpt-6-luna","choices":[{"message":{"role":"assistant","content":"client kind ok"}}]}`),
+	})
+	_, _ = inst.HandleCall("response.intercept_after", respAfter3)
+
+	usage3, _ := json.Marshal(UsageRecord{
+		RequestID:   "usage-uuid-3",
+		TraceID:     trace3,
+		Provider:    "codex",
+		Model:       "gpt-6-luna",
+		Stream:      false,
+		RequestedAt: time.Now().UTC(),
+		Detail:      UsageDetail{InputTokens: 10, OutputTokens: 4, TotalTokens: 14},
+	})
+	_, _ = inst.HandleCall("usage.handle", usage3)
+
+	d3 := fetchDetail("3")
+	if !strings.Contains(d3["response_body"].(string), "client kind ok") {
+		t.Fatalf("case 3 missing response_body for non-execution kind: %v", d3["response_body"])
+	}
+	if d3["response_text"] != "client kind ok" {
+		t.Fatalf("case 3 unexpected response_text: %v", d3["response_text"])
+	}
+}

@@ -17,6 +17,7 @@ import (
 // CapturedPayload holds bounded request/response headers & bodies correlated by TraceID / RequestID.
 type CapturedPayload struct {
 	CreatedAt       time.Time
+	Keys            []string
 	LogID           int64
 	Completed       bool
 	SourceFormat    string
@@ -57,48 +58,164 @@ func NewPayloadCache(maxBodyKB int) *PayloadCache {
 	}
 }
 
-func correlationKey(traceID, requestID string, meta map[string]any) string {
+func correlationKeys(traceID, requestID string, meta map[string]any) []string {
+	var keys []string
+	seen := make(map[string]struct{}, 4)
+	add := func(k string) {
+		if k == "" {
+			return
+		}
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
 	if t := strings.TrimSpace(traceID); t != "" {
-		return "t:" + t
+		add("t:" + t)
 	}
 	if meta != nil {
 		if t, ok := meta["trace_id"].(string); ok && strings.TrimSpace(t) != "" {
-			return "t:" + strings.TrimSpace(t)
-		}
-		if r, ok := meta["request_id"].(string); ok && strings.TrimSpace(r) != "" {
-			return "r:" + strings.TrimSpace(r)
+			add("t:" + strings.TrimSpace(t))
 		}
 	}
 	if r := strings.TrimSpace(requestID); r != "" {
-		return "r:" + r
+		add("r:" + r)
 	}
-	return ""
+	if meta != nil {
+		if r, ok := meta["request_id"].(string); ok && strings.TrimSpace(r) != "" {
+			add("r:" + strings.TrimSpace(r))
+		}
+	}
+	return keys
 }
 
-func (c *PayloadCache) getOrCreateLocked(key string) *CapturedPayload {
-	if p, ok := c.entries[key]; ok {
-		return p
+func correlationKey(traceID, requestID string, meta map[string]any) string {
+	keys := correlationKeys(traceID, requestID, meta)
+	if len(keys) == 0 {
+		return ""
 	}
-	if len(c.entries) >= c.maxItems {
-		c.evictExpiredLocked(time.Now())
+	return keys[0]
+}
+
+func (c *PayloadCache) getOrCreateMultiLocked(keys []string) *CapturedPayload {
+	var primary *CapturedPayload
+	for _, k := range keys {
+		p, ok := c.entries[k]
+		if !ok || p == nil {
+			continue
+		}
+		if primary == nil {
+			primary = p
+			continue
+		}
+		if p != primary {
+			mergePayloadsLocked(primary, p)
+			for _, pk := range p.Keys {
+				c.entries[pk] = primary
+				appendUniqueKey(&primary.Keys, pk)
+			}
+		}
 	}
-	p := &CapturedPayload{
-		CreatedAt: time.Now(),
+	if primary == nil {
+		if len(c.entries) >= c.maxItems {
+			c.evictExpiredLocked(time.Now())
+		}
+		primary = &CapturedPayload{
+			CreatedAt: time.Now(),
+		}
 	}
-	c.entries[key] = p
-	return p
+	for _, k := range keys {
+		c.entries[k] = primary
+		appendUniqueKey(&primary.Keys, k)
+	}
+	return primary
+}
+
+func appendUniqueKey(dst *[]string, key string) {
+	if key == "" {
+		return
+	}
+	for _, existing := range *dst {
+		if existing == key {
+			return
+		}
+	}
+	*dst = append(*dst, key)
+}
+
+func mergePayloadsLocked(dst, src *CapturedPayload) {
+	if dst == nil || src == nil || dst == src {
+		return
+	}
+	if dst.SourceFormat == "" && src.SourceFormat != "" {
+		dst.SourceFormat = src.SourceFormat
+	}
+	if dst.RequestedModel == "" && src.RequestedModel != "" {
+		dst.RequestedModel = src.RequestedModel
+	}
+	if (dst.Protocol == "" || dst.Protocol == parser.ProtocolOther) && src.Protocol != "" && src.Protocol != parser.ProtocolOther {
+		dst.Protocol = src.Protocol
+	}
+	if src.IsStream {
+		dst.IsStream = true
+	}
+	if len(dst.RequestHeaders) == 0 && len(src.RequestHeaders) > 0 {
+		dst.RequestHeaders = src.RequestHeaders.Clone()
+	}
+	if len(dst.RequestBody) == 0 && len(src.RequestBody) > 0 {
+		dst.RequestBody = append([]byte(nil), src.RequestBody...)
+	}
+	if dst.StatusCode == 0 && src.StatusCode > 0 {
+		dst.StatusCode = src.StatusCode
+	}
+	if len(dst.ResponseHeaders) == 0 && len(src.ResponseHeaders) > 0 {
+		dst.ResponseHeaders = src.ResponseHeaders.Clone()
+	}
+	if dst.ResponseBuf.Len() == 0 && src.ResponseBuf.Len() > 0 {
+		dst.ResponseBuf.Write(src.ResponseBuf.Bytes())
+		dst.RespTruncated = src.RespTruncated
+	}
+	if dst.StreamParser == nil && src.StreamParser != nil {
+		dst.StreamParser = src.StreamParser
+	}
+	if dst.LineBuf.Len() == 0 && src.LineBuf.Len() > 0 {
+		dst.LineBuf.Write(src.LineBuf.Bytes())
+		dst.SkipStreamLine = src.SkipStreamLine
+	}
+	if dst.LogID == 0 && src.LogID > 0 {
+		dst.LogID = src.LogID
+	}
+	if src.Completed {
+		dst.Completed = true
+	}
+}
+
+func (c *PayloadCache) deletePayloadLocked(p *CapturedPayload) {
+	if p == nil {
+		return
+	}
+	for _, k := range p.Keys {
+		if c.entries[k] == p {
+			delete(c.entries, k)
+		}
+	}
 }
 
 func (c *PayloadCache) evictExpiredLocked(now time.Time) {
 	cutoff := now.Add(-c.ttl)
-	for k, v := range c.entries {
-		if v.CreatedAt.Before(cutoff) {
-			delete(c.entries, k)
+	for _, v := range c.entries {
+		if v != nil && v.CreatedAt.Before(cutoff) {
+			c.deletePayloadLocked(v)
 		}
 	}
 	for len(c.entries) >= c.maxItems {
-		for k := range c.entries {
-			delete(c.entries, k)
+		for k, v := range c.entries {
+			if v != nil {
+				c.deletePayloadLocked(v)
+			} else {
+				delete(c.entries, k)
+			}
 			break
 		}
 	}
@@ -106,14 +223,14 @@ func (c *PayloadCache) evictExpiredLocked(now time.Time) {
 
 // RecordRequest stores request headers and body if not already captured from before-auth.
 func (c *PayloadCache) RecordRequest(req RequestInterceptRequest, isBefore bool) {
-	key := correlationKey(req.TraceID, req.RequestID, req.Metadata)
-	if key == "" {
+	keys := correlationKeys(req.TraceID, req.RequestID, req.Metadata)
+	if len(keys) == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	p := c.getOrCreateLocked(key)
+	p := c.getOrCreateMultiLocked(keys)
 	if req.SourceFormat != "" && p.SourceFormat == "" {
 		p.SourceFormat = req.SourceFormat
 	}
@@ -138,19 +255,19 @@ func (c *PayloadCache) RecordRequest(req RequestInterceptRequest, isBefore bool)
 	}
 }
 
-// RecordResponse captures a non-streaming execution response.
-func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) {
-	key := correlationKey("", resp.RequestID, resp.Metadata)
-	if key == "" {
-		return
-	}
-	if resp.Kind != "" && resp.Kind != "execution" {
-		return
+// RecordResponse captures a non-streaming response and returns a snapshot if LogID is already attached.
+func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) (int64, *CapturedPayload, parser.ParsedResponse) {
+	keys := correlationKeys(resp.TraceID, resp.RequestID, resp.Metadata)
+	if len(keys) == 0 {
+		return 0, nil, parser.ParsedResponse{}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	p := c.getOrCreateLocked(key)
+	p := c.getOrCreateMultiLocked(keys)
+	if resp.Kind != "" && resp.Kind != "execution" && p.ResponseBuf.Len() > 0 {
+		return 0, nil, parser.ParsedResponse{}
+	}
 	if resp.SourceFormat != "" && p.SourceFormat == "" {
 		p.SourceFormat = resp.SourceFormat
 	}
@@ -166,23 +283,39 @@ func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) {
 	if len(p.RequestBody) == 0 && len(resp.OriginalRequest) > 0 {
 		p.RequestBody = cloneBounded(resp.OriginalRequest, c.maxBytes)
 	}
+	if len(p.RequestBody) == 0 && len(resp.RequestBody) > 0 {
+		p.RequestBody = cloneBounded(resp.RequestBody, c.maxBytes)
+	}
 	if p.RequestHeaders == nil && resp.RequestHeaders != nil {
 		p.RequestHeaders = resp.RequestHeaders.Clone()
 	}
-	p.ResponseBuf.Reset()
-	p.RespTruncated = appendBounded(&p.ResponseBuf, resp.Body, c.maxBytes)
+	body := resp.Body
+	if len(body) == 0 {
+		body = resp.Payload
+	}
+	if len(body) > 0 {
+		p.ResponseBuf.Reset()
+		p.RespTruncated = appendBounded(&p.ResponseBuf, body, c.maxBytes)
+	}
+
+	if p.LogID > 0 {
+		parsed := finalizeCapturedLocked(p, c.maxBytes)
+		cp := cloneCapturedSnapshot(p, p.LogID)
+		return p.LogID, cp, parsed
+	}
+	return 0, nil, parser.ParsedResponse{}
 }
 
 // RecordStreamChunk captures streaming headers (ChunkIndex < 0) and payload chunks (ChunkIndex >= 0).
 func (c *PayloadCache) RecordStreamChunk(chunk StreamChunkInterceptRequest) {
-	key := correlationKey("", chunk.RequestID, chunk.Metadata)
-	if key == "" {
+	keys := correlationKeys(chunk.TraceID, chunk.RequestID, chunk.Metadata)
+	if len(keys) == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	p := c.getOrCreateLocked(key)
+	p := c.getOrCreateMultiLocked(keys)
 	p.IsStream = true
 	if chunk.SourceFormat != "" && p.SourceFormat == "" {
 		p.SourceFormat = chunk.SourceFormat
@@ -267,21 +400,13 @@ func finalizeCapturedLocked(p *CapturedPayload, maxBytes int) parser.ParsedRespo
 	return parser.ParsedResponse{}
 }
 
-// Snapshot reads the current captured payload for key without deleting it.
-func (c *PayloadCache) Snapshot(key string) (*CapturedPayload, parser.ParsedResponse) {
-	if key == "" {
-		return nil, parser.ParsedResponse{}
+func cloneCapturedSnapshot(p *CapturedPayload, logID int64) *CapturedPayload {
+	if p == nil {
+		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	p, ok := c.entries[key]
-	if !ok || p == nil {
-		return nil, parser.ParsedResponse{}
-	}
-	parsed := finalizeCapturedLocked(p, c.maxBytes)
 	cp := &CapturedPayload{
 		CreatedAt:       p.CreatedAt,
-		LogID:           p.LogID,
+		LogID:           logID,
 		Completed:       p.Completed,
 		SourceFormat:    p.SourceFormat,
 		RequestedModel:  p.RequestedModel,
@@ -294,7 +419,33 @@ func (c *PayloadCache) Snapshot(key string) (*CapturedPayload, parser.ParsedResp
 		RespTruncated:   p.RespTruncated,
 	}
 	cp.ResponseBuf.Write(p.ResponseBuf.Bytes())
-	return cp, parsed
+	return cp
+}
+
+// Snapshot reads the current captured payload for key without deleting it.
+func (c *PayloadCache) Snapshot(key string) (*CapturedPayload, parser.ParsedResponse) {
+	if key == "" {
+		return nil, parser.ParsedResponse{}
+	}
+	return c.SnapshotAny([]string{key})
+}
+
+// SnapshotAny reads the current captured payload matching any key in keys without deleting it.
+func (c *PayloadCache) SnapshotAny(keys []string) (*CapturedPayload, parser.ParsedResponse) {
+	if len(keys) == 0 {
+		return nil, parser.ParsedResponse{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, key := range keys {
+		p, ok := c.entries[key]
+		if !ok || p == nil {
+			continue
+		}
+		parsed := finalizeCapturedLocked(p, c.maxBytes)
+		return cloneCapturedSnapshot(p, p.LogID), parsed
+	}
+	return nil, parser.ParsedResponse{}
 }
 
 // AttachLogID links an inserted DB row ID to the in-flight cache entry.
@@ -303,30 +454,48 @@ func (c *PayloadCache) AttachLogID(key string, logID int64) {
 	if key == "" || logID <= 0 {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	p, ok := c.entries[key]
-	if !ok || p == nil {
+	c.AttachLogIDAny([]string{key}, logID)
+}
+
+// AttachLogIDAny links an inserted DB row ID to the in-flight cache entry matching any key.
+// If request.complete has already fired, it cleans up all aliases immediately.
+func (c *PayloadCache) AttachLogIDAny(keys []string, logID int64) {
+	if len(keys) == 0 || logID <= 0 {
 		return
 	}
-	p.LogID = logID
-	if p.Completed {
-		delete(c.entries, key)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, key := range keys {
+		p, ok := c.entries[key]
+		if !ok || p == nil {
+			continue
+		}
+		p.LogID = logID
+		if p.Completed {
+			c.deletePayloadLocked(p)
+		}
+		return
 	}
 }
 
 // Complete marks a request as finished (called from request.complete), deletes the cache entry
 // if AttachLogID already ran, and returns the final snapshot + logID so trailing chunks can be flushed.
 func (c *PayloadCache) Complete(traceID, requestID string, meta map[string]any) (int64, *CapturedPayload, parser.ParsedResponse) {
-	key := correlationKey(traceID, requestID, meta)
-	if key == "" {
+	keys := correlationKeys(traceID, requestID, meta)
+	if len(keys) == 0 {
 		return 0, nil, parser.ParsedResponse{}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	p, ok := c.entries[key]
-	if !ok || p == nil {
+	var p *CapturedPayload
+	for _, k := range keys {
+		if entry, ok := c.entries[k]; ok && entry != nil {
+			p = entry
+			break
+		}
+	}
+	if p == nil {
 		return 0, nil, parser.ParsedResponse{}
 	}
 	p.Completed = true
@@ -334,21 +503,8 @@ func (c *PayloadCache) Complete(traceID, requestID string, meta map[string]any) 
 	logID := p.LogID
 	var cp *CapturedPayload
 	if logID > 0 {
-		cp = &CapturedPayload{
-			CreatedAt:       p.CreatedAt,
-			LogID:           logID,
-			SourceFormat:    p.SourceFormat,
-			RequestedModel:  p.RequestedModel,
-			Protocol:        p.Protocol,
-			IsStream:        p.IsStream,
-			RequestHeaders:  p.RequestHeaders.Clone(),
-			RequestBody:     append([]byte(nil), p.RequestBody...),
-			StatusCode:      p.StatusCode,
-			ResponseHeaders: p.ResponseHeaders.Clone(),
-			RespTruncated:   p.RespTruncated,
-		}
-		cp.ResponseBuf.Write(p.ResponseBuf.Bytes())
-		delete(c.entries, key)
+		cp = cloneCapturedSnapshot(p, logID)
+		c.deletePayloadLocked(p)
 	}
 	return logID, cp, parsed
 }

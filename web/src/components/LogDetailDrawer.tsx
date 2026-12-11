@@ -411,6 +411,17 @@ function parseSSEFrames(raw: string): SSEFrame[] {
       currentEvent = line.slice(6).trim() || 'message';
     } else if (line.startsWith('data:')) {
       dataLines.push(line.slice(5).trimStart());
+    } else {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('{')) {
+        flush();
+        frames.push({
+          index: frames.length + 1,
+          event: 'chunk',
+          data: trimmed,
+          isDone: false,
+        });
+      }
     }
   }
   flush();
@@ -426,7 +437,9 @@ function parseResponsePayload(
     return { text: fallbackText, thinking: '', toolCalls: [] };
   }
 
-  if (isStream || respBody.includes('data:')) {
+  const trimmedResp = respBody.trimStart();
+  const looksLikeNDJSON = trimmedResp.startsWith('{') && respBody.includes('\n{');
+  if (isStream || trimmedResp.startsWith('data:') || trimmedResp.startsWith('event:') || looksLikeNDJSON) {
     const frames = parseSSEFrames(respBody);
     const textChunks: string[] = [];
     const thinkingChunks: string[] = [];
@@ -445,6 +458,7 @@ function parseResponsePayload(
             const delta = ((ch as Record<string, unknown>).delta ?? {}) as Record<string, unknown>;
             if (typeof delta.content === 'string') textChunks.push(delta.content);
             if (typeof delta.reasoning_content === 'string') thinkingChunks.push(delta.reasoning_content);
+            if (typeof delta.reasoning === 'string') thinkingChunks.push(delta.reasoning);
             if (typeof delta.thinking === 'string') thinkingChunks.push(delta.thinking);
             if (Array.isArray(delta.tool_calls)) {
               for (const tc of delta.tool_calls) {
@@ -534,6 +548,7 @@ function parseResponsePayload(
         const m = ((ch as Record<string, unknown>).message ?? {}) as Record<string, unknown>;
         if (typeof m.content === 'string') texts.push(m.content);
         if (typeof m.reasoning_content === 'string') thinkings.push(m.reasoning_content);
+        if (typeof m.reasoning === 'string') thinkings.push(m.reasoning);
         if (Array.isArray(m.tool_calls)) {
           for (const tc of m.tool_calls) {
             if (!tc || typeof tc !== 'object') continue;

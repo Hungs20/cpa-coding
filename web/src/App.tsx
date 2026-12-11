@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BarChart3, ListFilter, Tag, GitMerge, KeyRound, Trash2, X, Globe, Terminal, FlaskConical } from 'lucide-react';
-import { clearRequests, getHealth, getOverview, UnauthorizedError } from './api';
+import { clearRequests, getOverview, UnauthorizedError } from './api';
 import type { OverviewResponse, TimeRange } from './types';
 import { storeManagementKey } from './utils/auth';
 import { useI18n, type Lang } from './i18n';
@@ -42,11 +42,11 @@ export function App() {
   const [confirmClear, setConfirmClear] = useState(false);
 
   const overviewRequest = useRef(0);
-  const fetchOverviewAndHealth = useCallback(async () => {
+  const fetchOverview = useCallback(async () => {
     const request = ++overviewRequest.current;
     setLoadingOverview(true);
     try {
-      const [ov] = await Promise.all([getOverview(range), getHealth()]);
+      const ov = await getOverview(range);
       if (request !== overviewRequest.current) return;
       setOverview(ov);
       setConnected(true);
@@ -66,17 +66,31 @@ export function App() {
   }, [range]);
 
   useEffect(() => {
-    void fetchOverviewAndHealth();
-  }, [fetchOverviewAndHealth]);
+    void fetchOverview();
+  }, [fetchOverview]);
 
   useEffect(() => {
     if (needsAuth) return;
-    const id = window.setInterval(() => {
-      setPollTick((t) => t + 1);
-      void fetchOverviewAndHealth();
-    }, 3000);
-    return () => window.clearInterval(id);
-  }, [needsAuth, fetchOverviewAndHealth]);
+    const refreshActiveTab = () => {
+      if (document.hidden) return;
+      if (tab === 'overview') {
+        void fetchOverview();
+      } else if (tab === 'requests') {
+        setPollTick((t) => t + 1);
+      }
+    };
+    const id = window.setInterval(refreshActiveTab, 15000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        refreshActiveTab();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [needsAuth, tab, fetchOverview]);
 
   const handleSaveKey = (e: React.FormEvent) => {
     e.preventDefault();
@@ -87,7 +101,7 @@ export function App() {
     storeManagementKey(keyInput);
     setKeyInput('');
     setNeedsAuth(false);
-    void fetchOverviewAndHealth();
+    void fetchOverview();
   };
 
   const handleResetKey = () => {
@@ -101,7 +115,7 @@ export function App() {
     await clearRequests();
     setConfirmClear(false);
     setShowManageMenu(false);
-    void fetchOverviewAndHealth();
+    void fetchOverview();
   };
 
   const availableModels = (overview?.model_breakdown ?? [])
@@ -287,7 +301,7 @@ export function App() {
               <OverviewView
                 data={overview}
                 loading={loadingOverview}
-                onRefresh={() => void fetchOverviewAndHealth()}
+                onRefresh={() => void fetchOverview()}
                 onSelectModel={handleSelectModelFromOverview}
                 onSelectProvider={handleSelectProviderFromOverview}
               />
@@ -300,7 +314,7 @@ export function App() {
                 availableModels={availableModels}
                 availableProviders={availableProviders}
                 pollTick={pollTick}
-                onDataChanged={() => void fetchOverviewAndHealth()}
+                onDataChanged={() => void fetchOverview()}
               />
             )}
 
@@ -333,7 +347,7 @@ export function App() {
             )}
 
             {tab === 'pricing' && (
-              <PricingView onPricingChanged={() => void fetchOverviewAndHealth()} />
+              <PricingView onPricingChanged={() => void fetchOverview()} />
             )}
           </>
         )}
