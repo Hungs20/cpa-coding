@@ -972,3 +972,104 @@ func TestRecordResponseFallbackMismatchedIDAndSinglePending(t *testing.T) {
 		t.Fatalf("expected single pending fallback to match, got body=%v text=%v", d2["response_body"], d2["response_text"])
 	}
 }
+
+func TestSplitEntriesMergeOnExecutorAndUsage(t *testing.T) {
+	inst := &Instance{
+		cfg:         DefaultConfig(),
+		cache:       NewPayloadCache(2048),
+		flow:        NewFlowTracker(),
+		comboHealth: NewComboHealthTracker(),
+	}
+	cfg := DefaultConfig()
+	cfg.DBPath = filepath.Join(t.TempDir(), "split_merge.db")
+	cfg.PricingURL = "http://127.0.0.1:1/unreachable"
+	if err := inst.apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer inst.handleShutdown()
+
+	if err := inst.store.CreateComboRoute(context.Background(), store.ComboRoute{
+		Name:     "cheepest",
+		Strategy: "priority",
+		Enabled:  true,
+		Targets:  []store.ComboTarget{{Model: "gpt-6-luna", Provider: "codex"}},
+	}); err != nil {
+		t.Fatalf("CreateComboRoute: %v", err)
+	}
+
+	inst.SetHostCaller(func(method string, payload []byte) ([]byte, error) {
+		if method != "host.model.execute" {
+			return []byte(`{}`), nil
+		}
+		return json.Marshal(HostModelExecutionResponse{
+			StatusCode: http.StatusOK,
+			Headers:    http.Header{"Content-Type": []string{"application/json"}},
+			Body:       []byte(`{"id":"resp_split","model":"gpt-6-luna","choices":[{"message":{"role":"assistant","content":"Merged Split OK"}}]}`),
+		})
+	})
+
+	reqBody := []byte(`{"model":"cheepest","messages":[{"role":"user","content":"split test"}]}`)
+	// 1. intercept_before has only TraceID
+	reqBefore, _ := json.Marshal(RequestInterceptRequest{
+		TraceID:      "trace-split-1",
+		SourceFormat: "openai",
+		Model:        "cheepest",
+		Body:         reqBody,
+	})
+	_, _ = inst.HandleCall("request.intercept_before", reqBefore)
+
+	// 2. intercept_after creates a separate entry with only RequestID (translated body / empty body)
+	reqAfter, _ := json.Marshal(RequestInterceptRequest{
+		RequestID:    "req-inner-split-1",
+		SourceFormat: "openai",
+		Model:        "cheepest",
+	})
+	_, _ = inst.HandleCall("request.intercept_after", reqAfter)
+
+	// 3. executor.execute runs with Metadata["request_id"] = "req-inner-split-1" and empty trace_id
+	execPayload, _ := json.Marshal(ExecutorRequest{
+		Model:           "cheepest",
+		Format:          "openai",
+		SourceFormat:    "openai",
+		OriginalRequest: reqBody,
+		Metadata:        map[string]any{"request_id": "req-inner-split-1", "trace_id": ""},
+	})
+	raw, err := inst.HandleCall("executor.execute", execPayload)
+	if err != nil {
+		t.Fatalf("executor.execute err: %v", err)
+	}
+	var execEnv Envelope
+	if json.Unmarshal(raw, &execEnv) != nil || !execEnv.OK {
+		t.Fatalf("executor.execute failed: %s", string(raw))
+	}
+
+	// 4. usage.handle arrives with TraceID="trace-split-1" and its own RequestID
+	usageRec, _ := json.Marshal(UsageRecord{
+		RequestID:   "usage-split-1",
+		TraceID:     "trace-split-1",
+		Provider:    "codex",
+		Model:       "gpt-6-luna",
+		RequestedAt: time.Now().UTC(),
+		Detail:      UsageDetail{InputTokens: 10, OutputTokens: 4, TotalTokens: 14},
+	})
+	_, _ = inst.HandleCall("usage.handle", usageRec)
+
+	comp, _ := json.Marshal(RequestCompletion{TraceID: "trace-split-1", RequestID: "req-inner-split-1", StatusCode: 200})
+	_, _ = inst.HandleCall("request.complete", comp)
+
+	detReq, _ := json.Marshal(ManagementRequest{
+		Method: http.MethodGet,
+		Path:   APIBasePath + "/request",
+		Query:  url.Values{"id": {"1"}},
+	})
+	detRaw, _ := inst.HandleCall("management.handle", detReq)
+	var detEnv Envelope
+	var detResp ManagementResponse
+	_ = json.Unmarshal(detRaw, &detEnv)
+	_ = json.Unmarshal(detEnv.Result, &detResp)
+	var detail map[string]any
+	_ = json.Unmarshal(detResp.Body, &detail)
+	if !strings.Contains(detail["response_body"].(string), "Merged Split OK") || detail["response_text"] != "Merged Split OK" {
+		t.Fatalf("expected merged split response, got body=%v text=%v", detail["response_body"], detail["response_text"])
+	}
+}

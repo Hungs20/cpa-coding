@@ -391,6 +391,27 @@ func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) (int64, *Ca
 			break
 		}
 	}
+	// If key matched an entry without RequestBody/LogID (e.g. split between intercept_before and executor),
+	// also check if a matching pending entry exists by body or single-pending and merge them.
+	if p != nil && len(p.RequestBody) == 0 && p.LogID == 0 {
+		if other := c.findByRequestBodyLocked(reqBody); other != nil && other != p {
+			mergePayloadsLocked(other, p)
+			for _, pk := range p.Keys {
+				c.entries[pk] = other
+				appendUniqueKey(&other.Keys, pk)
+			}
+			p = other
+			matchSource = "key+body"
+		} else if other := c.findSinglePendingLocked(resp.Model); other != nil && other != p {
+			mergePayloadsLocked(other, p)
+			for _, pk := range p.Keys {
+				c.entries[pk] = other
+				appendUniqueKey(&other.Keys, pk)
+			}
+			p = other
+			matchSource = "key+pending"
+		}
+	}
 	if p == nil {
 		if p = c.findByRequestBodyLocked(reqBody); p != nil {
 			matchSource = "body"
@@ -403,6 +424,13 @@ func (c *PayloadCache) RecordResponse(resp ResponseInterceptRequest) (int64, *Ca
 	}
 	if p != nil && len(keys) > 0 {
 		for _, k := range keys {
+			if existing, ok := c.entries[k]; ok && existing != nil && existing != p && !(existing.Completed && existing.ResponseBuf.Len() > 0) {
+				mergePayloadsLocked(p, existing)
+				for _, ek := range existing.Keys {
+					c.entries[ek] = p
+					appendUniqueKey(&p.Keys, ek)
+				}
+			}
 			c.entries[k] = p
 			appendUniqueKey(&p.Keys, k)
 		}
@@ -684,6 +712,95 @@ func (c *PayloadCache) SnapshotAny(keys []string) (*CapturedPayload, parser.Pars
 		return cloneCapturedSnapshot(p, p.LogID), parsed
 	}
 	return nil, parser.ParsedResponse{}
+}
+
+// SnapshotForUsage reads the captured payload for usage.handle and, if its ResponseBuf is empty,
+// merges any unattached response-bearing sibling entry matching the request body or recent single candidate.
+func (c *PayloadCache) SnapshotForUsage(keys []string, model string) (*CapturedPayload, parser.ParsedResponse) {
+	if len(keys) == 0 {
+		return nil, parser.ParsedResponse{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var p *CapturedPayload
+	for _, key := range keys {
+		entry, ok := c.entries[key]
+		if !ok || entry == nil {
+			continue
+		}
+		if p == nil {
+			p = entry
+		} else if entry != p {
+			mergePayloadsLocked(p, entry)
+			for _, ek := range entry.Keys {
+				c.entries[ek] = p
+				appendUniqueKey(&p.Keys, ek)
+			}
+		}
+	}
+	if p == nil {
+		return nil, parser.ParsedResponse{}
+	}
+	if p.ResponseBuf.Len() == 0 {
+		cutoff := time.Now().Add(-2 * time.Minute)
+		seen := make(map[*CapturedPayload]struct{}, len(c.entries))
+		var bodyMatch *CapturedPayload
+		var recentCandidates []*CapturedPayload
+		for _, other := range c.entries {
+			if other == nil || other == p {
+				continue
+			}
+			if _, ok := seen[other]; ok {
+				continue
+			}
+			seen[other] = struct{}{}
+			if other.LogID != 0 || other.ResponseBuf.Len() == 0 || other.CreatedAt.Before(cutoff) {
+				continue
+			}
+			if len(p.RequestBody) > 0 && len(other.RequestBody) > 0 &&
+				(bytes.Equal(p.RequestBody, other.RequestBody) || bytes.Equal(bytes.TrimSpace(p.RequestBody), bytes.TrimSpace(other.RequestBody))) {
+				bodyMatch = other
+				break
+			}
+			recentCandidates = append(recentCandidates, other)
+		}
+		target := bodyMatch
+		if target == nil && len(recentCandidates) == 1 {
+			target = recentCandidates[0]
+		}
+		if target != nil {
+			mergePayloadsLocked(p, target)
+			for _, tk := range target.Keys {
+				c.entries[tk] = p
+				appendUniqueKey(&p.Keys, tk)
+			}
+			log.Printf("[cpa-coding] SnapshotForUsage merged sibling response model=%q respLen=%d", model, p.ResponseBuf.Len())
+		}
+	}
+	parsed := finalizeCapturedLocked(p, c.maxBytes)
+	return cloneCapturedSnapshot(p, p.LogID), parsed
+}
+
+// DebugSummary returns a compact summary of current cache entries without logging payload contents.
+func (c *PayloadCache) DebugSummary() string {
+	if c == nil {
+		return "nil"
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	seen := make(map[*CapturedPayload]struct{}, len(c.entries))
+	parts := make([]string, 0, len(c.entries))
+	for _, p := range c.entries {
+		if p == nil {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		parts = append(parts, fmt.Sprintf("{ptr=%p keys=%v req=%d resp=%d logID=%d done=%v model=%q}", p, p.Keys, len(p.RequestBody), p.ResponseBuf.Len(), p.LogID, p.Completed, p.RequestedModel))
+	}
+	return "[" + strings.Join(parts, ",") + "]"
 }
 
 // AttachLogID links an inserted DB row ID to the in-flight cache entry.
