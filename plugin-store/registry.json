@@ -11,9 +11,6 @@
         },
         "zh": {
           "description": "面向 AI 编程的 CLIProxyAPI v8 遥测与路由插件：实时追踪 Token 与提示词缓存节省、动态同步 models.dev 定价、对话/工具调用日志检查、OmniRoute 风格组合路由、自动视觉路由，以及 Claude Code/Codex/OpenCode/Pi/DeepSeek Harness 一键配置。"
-        },
-        "vi": {
-          "description": "Plugin hỗ trợ coding cho CLIProxyAPI v8: thống kê token, cache hit & tiết kiệm chi phí, giá động từ models.dev, xem log tool calls/code/SSE, Combo Router kiểu OmniRoute, Auto Vision Routing và cấu hình nhanh cho Claude Code, Codex, OpenCode, Pi, DeepSeek Harness."
         }
       },
       "author": "Hungs20",
